@@ -42,6 +42,7 @@ public final class ProjectPublisher extends JobService {
     private static Run active;
     private static long generation;
     private static long handledGeneration;
+    private static long queueScanGeneration = -1;
     private static long retryEpoch;
     private static long stagedEpoch;
     private static long retryAt;
@@ -91,9 +92,15 @@ public final class ProjectPublisher extends JobService {
     private static void request(Context context, boolean explicit, boolean staged) {
         try {
             Context app = appContext(context);
+            boolean checkBeforeScheduling;
+            long requested;
             synchronized (GATE) {
                 application = app;
-                generation++;
+                checkBeforeScheduling = !staged && (!state.running || queueScanGeneration == generation)
+                        && state.finalizedCount == 0 && (explicit || retryAt == 0)
+                        && !finishingJobs && !hasLiveJobsLocked();
+                requested = ++generation;
+                if (checkBeforeScheduling) queueScanGeneration = requested;
                 if (explicit) {
                     retryEpoch++;
                     retryAt = 0;
@@ -106,13 +113,45 @@ public final class ProjectPublisher extends JobService {
                 if (explicit || SystemClock.elapsedRealtime() >= retryAt) reserved = true;
                 updateSnapshotLocked(state.pendingCount, state.finalizedCount);
             }
-            // Reserve synchronously so callers cannot mistake a not-yet-started pass for idle.
-            if (!MAIN.post(() -> pump(app))) {
-                synchronized (GATE) { reserved = false; }
-                reportSchedulingFailure(app, "Android could not queue the project publisher.");
+            if (checkBeforeScheduling) {
+                try {
+                    WORKER.execute(() -> checkQueue(app, requested));
+                    return;
+                } catch (RuntimeException failure) {
+                    reportSchedulingFailure(app, "Pending capture status could not be queued: " + message(failure));
+                }
             }
+            postRequest(app, () -> pump(app));
         } catch (RuntimeException failure) {
             reportSchedulingFailure(null, "Background saving could not be scheduled: " + message(failure));
+        }
+    }
+
+    private static void checkQueue(Context app, long requested) {
+        synchronized (GATE) { if (generation != requested) return; }
+        ProjectStore.PendingCounts counts = readCounts(app);
+        postRequest(app, () -> {
+            boolean idle = counts != null && !counts.needsPublication;
+            synchronized (GATE) {
+                if (generation != requested) return;
+                queueScanGeneration = -1;
+                if (idle) {
+                    handledGeneration = requested;
+                    reserved = false;
+                    publicationError = "";
+                    schedulingError = "";
+                }
+                if (counts != null) updateSnapshotLocked(counts.pendingCount, counts.finalizedCount);
+            }
+            if (idle) broadcast(app, ACTION_STATE);
+            else publishWhenReady(app);
+        });
+    }
+
+    private static void postRequest(Context app, Runnable request) {
+        if (!MAIN.post(request)) {
+            synchronized (GATE) { reserved = false; }
+            reportSchedulingFailure(app, "Android could not queue the project publisher.");
         }
     }
 
@@ -165,6 +204,10 @@ public final class ProjectPublisher extends JobService {
     /** Main-thread scheduling only; queue scans and publication run on WORKER. */
     private static void pump(Context app) {
         refreshCounts(app);
+        publishWhenReady(app);
+    }
+
+    private static void publishWhenReady(Context app) {
         boolean cooling;
         boolean hasJobs;
         boolean needsPass;
@@ -424,9 +467,7 @@ public final class ProjectPublisher extends JobService {
     }
 
     private static void broadcast(Context app, String action) {
-        if (app == null) return;
-        try { app.sendBroadcast(new Intent(action).setPackage(app.getPackageName())); }
-        catch (RuntimeException ignored) { /* The durable queue does not depend on a UI receiver. */ }
+        if (app != null) CaptureUpdates.broadcast(app, new Intent(action));
     }
 
     private static final class Run {

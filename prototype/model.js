@@ -32,7 +32,7 @@ function timezoneMetadata(date) {
 }
 
 export function formatFilename(kind, date, id) {
-  if (!Object.hasOwn(KINDS, kind)) throw new TypeError('Unsupported media kind.');
+  if (!isMediaKind(kind)) throw new TypeError('Unsupported media kind.');
   if (typeof id !== 'string' || !id) throw new TypeError('A unique media ID is required.');
   const stamp = timestamp(date).replace(/[-:]/g, '').replace('.', '-');
   return `${kind}_${stamp}_${id.replace(/[^a-zA-Z0-9-]/g, '-')}.${KINDS[kind]}`;
@@ -48,9 +48,9 @@ export function createProject(state, { name, folder = state.defaultFolder, now =
   if (typeof name !== 'string' || !name.trim()) throw new TypeError('Enter a project name.');
   if (typeof folder !== 'string' || !folder.trim()) throw new TypeError('Choose a project folder.');
   const cleanName = name.trim();
-  const storageRoot = folder.trim().replace(/[\\/]+$/g, '');
+  const storageRoot = folder.trim().replace(/[\\/]+$/g, '') || '/';
   const folderName = safeFolderName(cleanName);
-  const projectFolder = `${storageRoot}/${folderName}`;
+  const projectFolder = storageRoot === '/' ? `/${folderName}` : `${storageRoot}/${folderName}`;
   if (state.projects.some((project) => project.folder.toLowerCase() === projectFolder.toLowerCase())) {
     throw new RangeError('A project already uses this folder. Choose another name or location.');
   }
@@ -64,7 +64,7 @@ export function createProject(state, { name, folder = state.defaultFolder, now =
 }
 
 export function addCapture(state, { kind, startedAt, endedAt, entryId, now = new Date() }) {
-  if (!Object.hasOwn(KINDS, kind)) throw new TypeError('Unsupported media kind.');
+  if (!isMediaKind(kind)) throw new TypeError('Unsupported media kind.');
   const start = timestamp(startedAt ?? now, 'recording start time');
   const end = timestamp(endedAt ?? start, 'recording end time');
   if (new Date(end) < new Date(start)) throw new RangeError('Capture cannot end before it starts.');
@@ -92,6 +92,24 @@ export function addCapture(state, { kind, startedAt, endedAt, entryId, now = new
   }
   entry.media.push(media);
   return { entry, media, project };
+}
+
+export function folderPreview(project) {
+  const limit = 4;
+  const latest = [];
+  let count = 0;
+  for (const entry of project.entries) {
+    count += entry.media.length;
+    for (const media of entry.media) {
+      const time = Date.parse(media.startedAt);
+      let index = latest.length;
+      while (index > 0 && time > latest[index - 1].time) index--;
+      if (index === limit) continue;
+      latest.splice(index, 0, { time, media });
+      if (latest.length > limit) latest.pop();
+    }
+  }
+  return { count, recent: latest.map(item => item.media) };
 }
 
 export function createInitialState(now = new Date()) {
@@ -150,6 +168,7 @@ export function projectManifest(project) {
 }
 
 function isString(value) { return typeof value === 'string' && value.trim().length > 0; }
+function isMediaKind(value) { return typeof value === 'string' && Object.hasOwn(KINDS, value); }
 function isTimestamp(value) { return typeof value === 'string' && Number.isFinite(Date.parse(value)); }
 
 function validState(state) {
@@ -166,11 +185,12 @@ function validState(state) {
     const filenames = new Set();
     for (const entry of project.entries) {
       if (!entry || !isString(entry.id) || entryIds.has(entry.id) || !isTimestamp(entry.createdAt) ||
+          (entry.title != null && typeof entry.title !== 'string') ||
           !Array.isArray(entry.media) || !entry.media.length) return false;
       entryIds.add(entry.id);
       for (const media of entry.media) {
         if (!media || !isString(media.id) || mediaIds.has(media.id) ||
-            !Object.hasOwn(KINDS, media.kind) || !isString(media.filename) ||
+            !isMediaKind(media.kind) || !isString(media.filename) ||
             /[\\/]/.test(media.filename) || filenames.has(media.filename) ||
             !isTimestamp(media.startedAt) || !isTimestamp(media.endedAt) ||
             Date.parse(media.endedAt) < Date.parse(media.startedAt) ||
@@ -187,12 +207,33 @@ function validState(state) {
   return projectIds.has(state.currentProjectId);
 }
 
-/** Invalid, absent, or older-schema local state resets to a safe sample notebook. */
-export function restoreState(raw) {
+export function readSavedState(raw) {
   try {
     const state = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    return validState(state) ? structuredClone(state) : createInitialState();
+    if (!validState(state)) return null;
+    const restored = typeof raw === 'string' ? state : structuredClone(state);
+    for (const project of restored.projects) {
+      if (isString(project.storageRoot)) continue;
+      const end = Math.max(project.folder.lastIndexOf('/'), project.folder.lastIndexOf('\\'));
+      project.storageRoot = end < 0 ? restored.defaultFolder : project.folder.slice(0, end) || '/';
+    }
+    return restored;
   } catch {
-    return createInitialState();
+    return null;
   }
+}
+
+export function restoreState(raw) {
+  return readSavedState(raw) ?? createInitialState();
+}
+
+// Projects, entries and attachments append in creation order regardless of the displayed sort.
+export function keepsCaptures(next, local) {
+  return local.projects.every((project, p) => {
+    const saved = next.projects[p];
+    return saved?.id === project.id && project.entries.every((entry, e) => {
+      const updated = saved.entries[e];
+      return updated?.id === entry.id && entry.media.every((file, m) => updated.media[m]?.id === file.id);
+    });
+  });
 }

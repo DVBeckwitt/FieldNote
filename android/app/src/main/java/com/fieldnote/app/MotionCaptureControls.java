@@ -33,11 +33,14 @@ public final class MotionCaptureControls {
         this.listener = listener;
         Context app = context.getApplicationContext();
         preferences = app.getSharedPreferences("fieldnote", Context.MODE_PRIVATE);
-        Object saved = preferences.getAll().get(ENABLED_KEY);
-        if (saved == null) saved = preferences.getAll().get("motion_controls");
-        enabled = saved == null || Boolean.TRUE.equals(saved);
-        // Adopt the old on/off choice once; obsolete trained profiles are neither read nor erased.
-        preferences.edit().putBoolean(ENABLED_KEY, enabled).apply();
+        boolean migrate = !preferences.contains(ENABLED_KEY);
+        try {
+            enabled = preferences.getBoolean(migrate ? "motion_controls" : ENABLED_KEY, true);
+        } catch (ClassCastException malformed) {
+            enabled = false;
+            migrate = true;
+        }
+        if (migrate) preferences.edit().putBoolean(ENABLED_KEY, enabled).apply();
         manager = app.getSystemService(SensorManager.class);
         accelerometer = manager == null ? null : manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         available = accelerometer != null;

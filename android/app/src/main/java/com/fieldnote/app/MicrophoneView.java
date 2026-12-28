@@ -37,7 +37,8 @@ public class MicrophoneView extends View {
     private final Shader recordingHaloGradient = new RadialGradient(0, 0, 1,
             new int[]{Color.TRANSPARENT, 0xffbb88ff, Color.TRANSPARENT},
             new float[]{.70f, .86f, 1f}, Shader.TileMode.CLAMP);
-    public boolean recording, locked;
+    private boolean recording, locked;
+    private boolean pulseEnabled = true;
     private long pressStartedAt;
 
     public MicrophoneView(Context context, boolean dark, int accent,
@@ -52,6 +53,19 @@ public class MicrophoneView extends View {
         haloGradient = new RadialGradient(0, 0, 1,
                 new int[]{Color.TRANSPARENT, accent, Color.TRANSPARENT}, new float[]{.73f, .88f, 1f}, Shader.TileMode.CLAMP);
         paint.setStrokeCap(Paint.Cap.ROUND);
+    }
+
+    public void setCaptureState(boolean recording, boolean locked) {
+        if (this.recording == recording && this.locked == locked) return;
+        this.recording = recording;
+        this.locked = locked;
+        invalidate();
+    }
+
+    void setPulseEnabled(boolean enabled) {
+        if (pulseEnabled == enabled) return;
+        pulseEnabled = enabled;
+        if (recording || isPressed()) invalidate();
     }
 
     public void press(boolean pressed) {
@@ -101,7 +115,7 @@ public class MicrophoneView extends View {
                 hostWidth() / 2f - dp(RecordingGesture.ACTIVATION_DISTANCE_DP) - dp(4)));
         float restRadius = Math.min(cx, cy) - dp(16);
         float radius = restRadius + (compactRadius - restRadius) * compact;
-        boolean animate = ValueAnimator.areAnimatorsEnabled();
+        boolean animate = pulseEnabled && ValueAnimator.areAnimatorsEnabled();
         long now = SystemClock.uptimeMillis();
         float pulse = animate && (recording || isPressed())
                 ? .5f + .5f * (float) Math.sin((recording ? now : now - pressStartedAt) * .0035) : .5f;
@@ -119,7 +133,8 @@ public class MicrophoneView extends View {
         paint.setStyle(Paint.Style.FILL);
         canvas.save();
         canvas.translate(cx, cy);
-        float haloRadius = radius + dp(recording ? 12 + 4 * pulse : isPressed() ? 15 : 11);
+        float haloRadius = radius + getResources().getDisplayMetrics().density
+                * (recording ? 12 + 4 * pulse : isPressed() ? 15 : 11);
         canvas.scale(haloRadius, haloRadius);
         paint.setShader(recording ? recordingHaloGradient : haloGradient);
         paint.setAlpha(recording ? Math.round(100 + 50 * pulse)

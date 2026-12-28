@@ -1,3 +1,101 @@
+# 1.1.0 validation
+
+[Fieldnote 1.1.0](https://github.com/DVBeckwitt/FieldNote/releases/tag/v1.1.0)
+uses phone version code **29** and Fieldnote Voice version code **3**.
+
+## Release packages
+
+| Signed APK | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `Fieldnote-1.1.0.apk` | 55,225,091 | `4044dad4191effdaae77538ef37347c2a0b2c1a23574268eb79896dfe74e4259` |
+| `Fieldnote-Voice-1.1.0.apk` | 63,238 | `b55690ef1efab95d18c212fd52a2d81ca480d3f007fc1ef7cfd12f059a9f5079` |
+
+Both packages passed APK Signature Scheme v2 verification and 16 KiB
+alignment checks. The signing certificate matches the published 1.0.0 and
+beta 2 packages. Both target SDK 35, disable debugging and omit Android
+internet permission.
+
+The universal phone download is **27,105,825 bytes smaller (32.9%)** than
+1.1.0 beta 2. Native libraries for arm64-v8a, armeabi-v7a, x86 and x86_64
+are compressed in the APK. Android extracts the matching set at install
+time. All 18 assets and all eight packaged libraries matched beta 2
+byte for byte. Three older architectures had only a helper library in
+beta 2 and lacked the speech engine. Their unused copies were omitted.
+Version 1.0.0 shipped without the speech model and was much smaller.
+
+## Local verification
+
+- Windows, JDK 21, Gradle 8.14.6, Android Gradle Plugin 8.6.0 and SDK 35.
+  All 73 phone JVM tests passed in both debug and release, as did four
+  shared watch protocol tests. Release lint reported zero errors, 49 phone
+  warnings and zero watch warnings. The repository has no hosted CI workflows.
+- Node 24.22.1 syntax checks, all 12 prototype tests and the standalone
+  build passed. Chromium 147 ran 12 local checks against each of the source
+  and built previews, including input, layout and storage recovery.
+- On Wear OS 3 (API 30), all 20 watch tests passed. An in-place update
+  from the published Fieldnote Voice 1.0.0 preserved the app identity,
+  microphone permission and two queued recordings. The names and audio
+  bytes matched before and after the update.
+- Android 8 (API 26) ran the full 401-test suite with 399 passes. The two
+  large-model memory tests skipped on the 1.5 GiB emulator. A stale test
+  project from a prior interruption blocked three transcription checks
+  during development. The clean run passed all three. The eight widget
+  tests passed again after tightening the second-tap timing check, along
+  with four additional runs of the cancellation case.
+- On Android 16 (API 36, 4.5 GiB), all 401 tests passed in a single run,
+  including both large-model recovery cases. An earlier run ended when
+  the emulator exited. After a cold boot, the complete suite and four
+  extra widget cancellation runs passed. The cancellation test now checks
+  that Android delivered the second tap while project lookup was blocked.
+- On Android 16 the signed update from 1.1.0 beta 2 retained the selected
+  folder, linked text, microphone permission and installation identity.
+  Both index files and the audio were byte-identical. The updated app
+  opened the linked note and started playback of the existing recording.
+- The signed update from 1.0.0 on Android 8 retained microphone permission
+  and converted an existing project to an editable folder. The original ZIP
+  and audio hashes, project and entry IDs, text and tags matched. Saving a
+  new recording, finishing and reopening through the original ZIP retained
+  the same folder. Both indexes and the audio files were unchanged across
+  close and reopen. Tag and text search located the imported note.
+- **Clear Small cache** increased free space on the emulator's data volume
+  by 69,280 KiB (about 71 MB). All project hashes stayed unchanged. Small
+  unpacked again offline for the next recording. Three new captures on a
+  muted emulator produced the expected `no_speech` result, including a
+  recording with a linked text note.
+
+## Performance checks
+
+A synthetic 160-note project with a 4.72 MB index was tested with the
+debug storage provider. Each emulator ran the builds in the order
+before, after, after, before, before, after. The table reports the median
+of each run's median time in milliseconds for the earlier and updated
+index parsing code during development.
+
+| Operation | Android 8 before | Android 8 after | Android 16 before | Android 16 after |
+| --- | ---: | ---: | ---: | ---: |
+| Verify and read the index | 308 | 108 | 179 | 121 |
+| Save a text edit | 653 | 372 | 644 | 427 |
+| Save a photo to the project | 935 | 338 | 919 | 404 |
+| Save a completed transcript | 936 | 319 | 938 | 394 |
+
+These timings measure project operations. Camera startup, speech recognition
+and real storage provider latency are outside this comparison. A compressible
+4,720,966-byte index used about 261 KB in the private offline cache. The
+editable project retained its original JSON format.
+
+In a separate Android 8 check, the 1,000-note list had 19 attached views
+at the oldest entry after row reuse, down from 4,002. Across three runs per
+build, the median refresh time in each run fell from 498–691 ms to 113–124 ms.
+The visible note kept its position as five new notes arrived. These debug
+measurements depend on screen size and emulator load.
+
+The phone and watch checks used dedicated emulators. This release did not
+repeat physical camera, microphone, watch or paired Bluetooth tests. Large
+model recovery tests simulate interrupted loads. Full and GigaSpeech were
+not benchmarked on physical hardware.
+
+---
+
 # 1.1.0-beta.2 validation
 
 Fieldnote **1.1.0-beta.2**, phone code **28**, was validated on 2026-11-09.

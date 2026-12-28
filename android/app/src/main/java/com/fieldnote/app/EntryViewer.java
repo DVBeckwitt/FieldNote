@@ -3,7 +3,6 @@ package com.fieldnote.app;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
-import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -56,7 +55,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -99,6 +97,7 @@ public final class EntryViewer extends Dialog {
     private final Activity activity;
     private final ProjectStore store;
     private final Uri projectUri;
+    private final String projectId;
     private final JSONObject entry;
     private final boolean dark;
     private final AttachmentListener attachments;
@@ -106,25 +105,27 @@ public final class EntryViewer extends Dialog {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Handler editCompletion = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
-    private final ExecutorService edits = Executors.newSingleThreadExecutor();
     private final List<MediaCard> cards = new ArrayList<>();
-    private final List<Bitmap> bitmaps = new ArrayList<>();
+    private final List<MediaCard> photos = new ArrayList<>();
     private final AudioManager audioManager;
     private final AudioFocusRequest focus;
     private final int background, panel, inset, control, border, accent, ink, muted;
     private boolean closed;
     private boolean focusHeld;
+    private MediaCard activePlayback;
     private AlertDialog metadataDialog;
     private AlertDialog markerDialog;
+    private MarkerDraft markerDraft;
     private AlertDialog transcriptDialog;
     private Runnable annotationsChanged;
 
     /** Called on the main thread after a verified edit, including edits finishing after dismissal. */
     public void setOnAnnotationsChangedListener(Runnable listener) { annotationsChanged = listener; }
 
-    /** Refreshes transcript fields from the host's verified snapshot without disturbing playback. */
-    void refreshTranscripts(Uri project, JSONObject updatedProject) {
+    /** Refreshes annotations from the host's verified snapshot without disturbing playback. */
+    void refreshAnnotations(Uri project, JSONObject updatedProject) {
         if (!live() || !projectUri.equals(project) || updatedProject == null) return;
+        if (projectId != null && !projectId.equals(updatedProject.optString("id"))) return;
         JSONArray entries = updatedProject.optJSONArray("entries");
         if (entries == null) return;
         for (int i = 0; i < entries.length(); i++) {
@@ -140,8 +141,9 @@ public final class EntryViewer extends Dialog {
             for (MediaCard card : cards) {
                 JSONObject media = byId.get(card.media.optString("id"));
                 if (card.transcriptSection != null && media != null
-                        && card.media.optString("sha256").equals(media.optString("sha256"))) {
+                        && card.media.optString("sha256").equalsIgnoreCase(media.optString("sha256"))) {
                     card.renderTranscript(media.optJSONObject("transcript"));
+                    card.renderMarkers(media.optJSONArray("markers"));
                 }
             }
             return;
@@ -155,10 +157,16 @@ public final class EntryViewer extends Dialog {
 
     public EntryViewer(Activity activity, ProjectStore store, Uri projectUri, JSONObject entry,
                        boolean dark, AttachmentListener callback, EditListener editor) {
+        this(activity, store, projectUri, store.knownProjectId(projectUri), entry, dark, callback, editor);
+    }
+
+    EntryViewer(Activity activity, ProjectStore store, Uri projectUri, String projectId, JSONObject entry,
+                boolean dark, AttachmentListener callback, EditListener editor) {
         super(activity, dark ? R.style.FieldnoteDark : R.style.FieldnoteLight);
         this.activity = activity;
         this.store = store;
         this.projectUri = projectUri;
+        this.projectId = projectId;
         this.entry = entry;
         this.dark = dark;
         this.attachments = callback;
@@ -309,7 +317,17 @@ public final class EntryViewer extends Dialog {
         }
         content.addView(actions);
         setContentView(root);
-        for (MediaCard card : cards) load(card);
+        ProjectStore.MediaBatch clips = store.new MediaBatch(projectUri);
+        for (MediaCard card : cards) {
+            if (card.photo == null) load(card, clips);
+            else photos.add(card);
+        }
+        if (!photos.isEmpty()) {
+            View.OnLayoutChangeListener layout = (view, l, t, r, b, oldL, oldT, oldR, oldB) -> updatePhotos(scroll);
+            content.addOnLayoutChangeListener(layout);
+            scroll.addOnLayoutChangeListener(layout);
+            scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> updatePhotos(scroll));
+        }
     }
 
     @Override protected void onStart() {
@@ -338,8 +356,7 @@ public final class EntryViewer extends Dialog {
             main.post(this::stopPlayback);
             return;
         }
-        main.removeCallbacks(tick);
-        for (MediaCard card : cards) card.releasePlayback();
+        if (activePlayback != null) activePlayback.releasePlayback();
         abandonFocus();
     }
 
@@ -349,61 +366,95 @@ public final class EntryViewer extends Dialog {
             stopPlayback();
             main.removeCallbacksAndMessages(null);
             io.shutdownNow();
-            edits.shutdown(); // Accepted annotation writes retain their storage transaction.
             if (metadataDialog != null) {
                 metadataDialog.dismiss();
                 metadataDialog = null;
             }
             if (markerDialog != null) { markerDialog.dismiss(); markerDialog = null; }
             if (transcriptDialog != null) { transcriptDialog.dismiss(); transcriptDialog = null; }
-            for (MediaCard card : cards) if (card.photo != null) card.photo.setImageDrawable(null);
-            // Drop view references; Android may still draw a just-dismissed window for its exit animation.
-            bitmaps.clear();
+            for (MediaCard card : photos) card.releasePreview();
         }
         super.dismiss();
     }
 
     private boolean live() { return !closed && !activity.isFinishing() && !activity.isDestroyed(); }
 
-    private boolean hasActivePlayback() {
-        for (MediaCard card : cards) if (card.wantsPlay) return true;
-        return false;
-    }
-
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            if (!live() || !hasActivePlayback()) return;
-            for (MediaCard card : cards) card.updateProgress();
-            if (hasActivePlayback()) main.postDelayed(this, 250);
+            if (!live() || activePlayback == null) return;
+            activePlayback.updateProgress();
+            if (activePlayback != null) main.postDelayed(this, 250);
         }
     };
 
-    private void load(MediaCard card) {
+    private void updatePhotos(ScrollView scroll) {
+        int height = scroll.getHeight();
+        if (!live() || height == 0) return;
+        int top = scroll.getScrollY() - height;
+        int bottom = scroll.getScrollY() + 2 * height;
+        ProjectStore.MediaBatch previews = null;
+        for (MediaCard card : photos) {
+            boolean nearby = card.layout.getBottom() > top && card.layout.getTop() < bottom;
+            if (nearby == card.previewRequested) continue;
+            if (!nearby) card.releasePreview();
+            else {
+                card.previewRequested = true;
+                card.status.setText("Opening original…");
+                if (previews == null) previews = store.new MediaBatch(projectUri);
+                load(card, previews);
+            }
+        }
+    }
+
+    private void load(MediaCard card, ProjectStore.MediaBatch batch) {
+        int request = card.previewGeneration;
         io.execute(() -> {
             Bitmap bitmap = null;
             try {
-                Uri uri = store.mediaUri(projectUri, card.media.optString("path"));
+                if (request != card.previewGeneration) return;
+                Uri uri = batch.resolve(card.media.optString("path"));
+                if (request != card.previewGeneration) return;
                 if (card.photo != null) bitmap = decodePhoto(uri);
                 Bitmap ready = bitmap;
                 main.post(() -> {
-                    if (!live()) { if (ready != null) ready.recycle(); return; }
+                    if (!live() || request != card.previewGeneration) {
+                        if (ready != null) ready.recycle();
+                        return;
+                    }
                     card.uri = uri;
                     card.status.setText("");
                     if (ready != null) {
-                        bitmaps.add(ready);
                         card.photo.setImageBitmap(ready);
-                        int available = activity.getResources().getDisplayMetrics().widthPixels - dp(72);
-                        int height = Math.max(dp(150), Math.min(dp(480), Math.round((float) available * ready.getHeight() / ready.getWidth())));
-                        card.photo.setLayoutParams(new LinearLayout.LayoutParams(-1, height));
+                        int height = photoHeight(ready.getWidth(), ready.getHeight());
+                        if (height != card.photo.getLayoutParams().height)
+                            card.photo.setLayoutParams(new LinearLayout.LayoutParams(-1, height));
                     }
                     if (card.play != null) card.play.setEnabled(true);
-                    if (card.markerRows != null) card.renderMarkers();
+                    if (card.markerRows != null) card.enableMarkerPlayback();
                 });
             } catch (Exception | OutOfMemoryError error) {
                 if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
-                main.post(() -> { if (live()) card.status.setText("Unable to open this original. " + errorText(error)); });
+                main.post(() -> {
+                    if (live() && request == card.previewGeneration)
+                        card.status.setText("Unable to open this original. " + errorText(error));
+                });
             }
         });
+    }
+
+    private int photoHeight(int width, int height) {
+        if (width <= 0 || height <= 0) return dp(260);
+        int available = activity.getResources().getDisplayMetrics().widthPixels - dp(72);
+        return Math.max(dp(150), Math.min(dp(480), Math.round((float) available * height / width)));
+    }
+
+    private int initialPhotoHeight(JSONObject media) {
+        JSONObject metadata = media.optJSONObject("metadata");
+        JSONObject camera = metadata == null ? null : metadata.optJSONObject("camera");
+        if (camera == null) return dp(260);
+        int width = camera.optInt("jpegWidthPixels"), height = camera.optInt("jpegHeightPixels");
+        return camera.optInt("jpegOrientationDegrees") % 180 == 90
+                ? photoHeight(height, width) : photoHeight(width, height);
     }
 
     private Bitmap decodePhoto(Uri uri) throws IOException {
@@ -450,7 +501,7 @@ public final class EntryViewer extends Dialog {
             selected.status.setText("Finish recording before playing this media.");
             return false;
         }
-        for (MediaCard card : cards) if (card != selected) card.releasePlayback();
+        if (activePlayback != null && activePlayback != selected) activePlayback.releasePlayback();
         if (!focusHeld) {
             focusHeld = audioManager != null && audioManager.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
             if (!focusHeld) selected.status.setText("Audio is busy. Try Play again.");
@@ -463,18 +514,35 @@ public final class EntryViewer extends Dialog {
         focusHeld = false;
     }
 
+    private static boolean sameMarkers(JSONArray before, JSONArray after) {
+        if (before == after) return true;
+        if (before == null || after == null || before.length() != after.length()) return false;
+        for (int i = 0; i < before.length(); i++) {
+            JSONObject a = before.optJSONObject(i), b = after.optJSONObject(i);
+            if (a == null || b == null || !a.optString("id").equals(b.optString("id"))
+                    || !a.optString("mediaId").equals(b.optString("mediaId"))
+                    || !a.optString("createdAt").equals(b.optString("createdAt"))
+                    || a.optLong("offsetMs") != b.optLong("offsetMs")
+                    || !a.optString("label").equals(b.optString("label"))) return false;
+        }
+        return true;
+    }
+
     private final class MediaCard {
         final JSONObject media;
         final LinearLayout layout;
         final TextView status;
         final boolean isVideo;
         ImageView photo;
+        boolean previewRequested;
+        volatile int previewGeneration;
         VideoView video;
         TextView videoPlaceholder;
         Button play;
         SeekBar seek;
         TextView position;
         LinearLayout markerRows;
+        JSONArray displayedMarkers;
         Button addMarker;
         TextView markerStatus;
         LinearLayout transcriptSection;
@@ -485,12 +553,20 @@ public final class EntryViewer extends Dialog {
         Uri uri;
         MediaPlayer audio;
         boolean prepared;
-        boolean wantsPlay;
         boolean seeking;
         boolean pendingSeek;
         int savedPosition;
         int duration;
+        int displayedSecond = -1;
+        int displayedTotal = -1;
         int generation;
+
+        void releasePreview() {
+            previewRequested = false;
+            previewGeneration++;
+            // The renderer can still use a bitmap after it leaves the viewport.
+            photo.setImageDrawable(null);
+        }
 
         MediaCard(JSONObject media) {
             this.media = media;
@@ -508,6 +584,11 @@ public final class EntryViewer extends Dialog {
             TextView capturedAt = text(captureTime(media.optString("startedAt")), 12, muted);
             capturedAt.setPadding(0, dp(4), 0, 0);
             caption.addView(capturedAt);
+            if ("interrupted".equals(media.optString("status"))) {
+                JSONObject metadata = media.optJSONObject("metadata");
+                caption.addView(text(metadata != null && metadata.has("recoveredAt")
+                        ? "Recovered audio · estimated end time" : "Interrupted recording · may be incomplete", 12, muted));
+            }
             layout.addView(caption);
             status = text("Opening original…", 13, muted);
             if (kind.equals("photo")) {
@@ -517,7 +598,7 @@ public final class EntryViewer extends Dialog {
                 photo.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 photo.setBackground(surface(inset, 14, Color.TRANSPARENT));
                 photo.setClipToOutline(true);
-                layout.addView(photo, new LinearLayout.LayoutParams(-1, dp(260)));
+                layout.addView(photo, new LinearLayout.LayoutParams(-1, initialPhotoHeight(media)));
             } else if (kind.equals("audio") || isVideo) {
                 if (isVideo) {
                     FrameLayout frame = new FrameLayout(activity);
@@ -549,17 +630,19 @@ public final class EntryViewer extends Dialog {
                 seek.setThumbTintList(ColorStateList.valueOf(accent));
                 seek.setProgressBackgroundTintList(ColorStateList.valueOf(border));
                 seek.setEnabled(false);
+                seek.setMax(playbackMillis(EntryAnnotations.timelineDuration(media, media.optLong("durationMs"))));
                 layout.addView(seek, new LinearLayout.LayoutParams(-1, dp(48)));
-                position = text("0:00 / " + durationLabel(media.optLong("durationMs")), 13, muted);
+                position = text("", 13, muted);
                 position.setId(isVideo ? VIDEO_STATUS_ID : AUDIO_STATUS_ID);
                 position.setContentDescription(isVideo ? "Video playback position" : "Audio playback position");
                 position.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
                 position.setFontFeatureSettings("tnum");
+                showPosition(0);
                 layout.addView(position);
                 seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                     @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
                         if (fromUser) {
-                            position.setText(durationLabel(value) + " / " + durationLabel(duration));
+                            showPosition(value);
                             // Keyboard and accessibility changes have no touch-stop callback.
                             if (!seeking) commitSeek(value);
                         }
@@ -595,7 +678,7 @@ public final class EntryViewer extends Dialog {
                 markerStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
                 markers.addView(markerStatus);
                 layout.addView(markers);
-                renderMarkers();
+                renderMarkers(media.optJSONArray("markers"));
 
                 transcriptSection = column();
                 TextView transcriptHeading = text("Transcript", 14, muted);
@@ -648,10 +731,19 @@ public final class EntryViewer extends Dialog {
             readTranscript.setVisibility(hasPreview ? View.VISIBLE : View.GONE);
         }
 
-        void renderMarkers() {
+        void enableMarkerPlayback() {
+            addMarker.setEnabled(true);
+            for (int i = 0; i < markerRows.getChildCount(); i++) {
+                View jump = markerRows.getChildAt(i).findViewById(MARKER_PLAY_ID);
+                if (jump != null) jump.setEnabled(true);
+            }
+        }
+
+        void renderMarkers(JSONArray stored) {
+            if (markerRows.getChildCount() != 0 && sameMarkers(displayedMarkers, stored)) return;
+            displayedMarkers = stored;
             markerRows.removeAllViews();
             ArrayList<JSONObject> markers = new ArrayList<>();
-            JSONArray stored = media.optJSONArray("markers");
             if (stored != null) for (int i = 0; i < stored.length(); i++) {
                 JSONObject marker = stored.optJSONObject(i);
                 if (marker != null && media.optString("id").equals(marker.optString("mediaId"))) markers.add(marker);
@@ -706,25 +798,42 @@ public final class EntryViewer extends Dialog {
             } catch (IllegalStateException error) { fail("The media is no longer ready. Try Play again."); }
         }
 
+        private void showPosition(int value) {
+            if (seek.getProgress() != value) seek.setProgress(value);
+            int current = seek.getProgress() / 1000;
+            int total = seek.getMax() / 1000;
+            if (current == displayedSecond && total == displayedTotal) return;
+            displayedSecond = current;
+            displayedTotal = total;
+            position.setText(durationLabel(seek.getProgress()) + " / " + durationLabel(seek.getMax()));
+        }
+
+        private void setDuration(int milliseconds) {
+            duration = Math.max(0, milliseconds);
+            seek.setMax(duration);
+            seek.setEnabled(duration > 0);
+            savedPosition = Math.min(savedPosition, duration);
+            showPosition(savedPosition);
+        }
+
         void playFrom(long offsetMs) {
             if (uri == null || isVideo || !allowPlayback(this)) return;
-            releasePlayback();
-            savedPosition = (int) Math.max(0, Math.min(Integer.MAX_VALUE, offsetMs));
+            if (activePlayback == this) releasePlayback();
+            savedPosition = playbackMillis(offsetMs);
             if (duration > 0) savedPosition = Math.min(savedPosition, duration);
-            seek.setProgress(savedPosition);
-            position.setText(durationLabel(savedPosition) + " / " + durationLabel(duration > 0 ? duration : media.optLong("durationMs")));
-            toggle();
+            showPosition(savedPosition);
+            startPlayback();
         }
 
         void toggle() {
-            if (wantsPlay) {
+            if (activePlayback == this) {
                 releasePlayback();
                 abandonFocus();
-                return;
-            }
-            if (uri == null || !allowPlayback(this)) return;
-            wantsPlay = true;
-            main.removeCallbacks(tick);
+            } else if (uri != null && allowPlayback(this)) startPlayback();
+        }
+
+        private void startPlayback() {
+            activePlayback = this;
             main.post(tick);
             status.setText("Loading…");
             setPlayLabel();
@@ -735,13 +844,11 @@ public final class EntryViewer extends Dialog {
 
         private void prepareVideo(int token) {
             video.setOnPreparedListener(player -> {
-                if (token != generation || !live() || !wantsPlay) return;
+                if (token != generation || !live() || activePlayback != this) return;
                 if (!allowPlayback(this)) { releasePlayback(); abandonFocus(); return; }
                 try {
                     prepared = true;
-                    duration = Math.max(0, player.getDuration());
-                    seek.setMax(duration);
-                    seek.setEnabled(duration > 0);
+                    setDuration(player.getDuration());
                     if (savedPosition > 0) video.seekTo(savedPosition);
                     videoPlaceholder.setVisibility(View.GONE);
                     status.setText("");
@@ -762,18 +869,15 @@ public final class EntryViewer extends Dialog {
             audio = player;
             player.setAudioAttributes(attributes());
             player.setOnPreparedListener(ready -> {
-                if (token != generation || audio != ready || !live() || !wantsPlay) return;
+                if (token != generation || audio != ready || !live() || activePlayback != this) return;
                 if (!allowPlayback(this)) { releasePlayback(); abandonFocus(); return; }
                 try {
                     prepared = true;
-                    duration = Math.max(0, ready.getDuration());
-                    seek.setMax(duration);
-                    seek.setEnabled(duration > 0);
-                    savedPosition = Math.min(savedPosition, duration);
+                    setDuration(ready.getDuration());
                     if (savedPosition > 0) {
                         pendingSeek = true;
                         ready.setOnSeekCompleteListener(seeked -> {
-                            if (token != generation || audio != seeked || !live() || !wantsPlay) return;
+                            if (token != generation || audio != seeked || !live() || activePlayback != this) return;
                             if (!allowPlayback(this)) { releasePlayback(); abandonFocus(); return; }
                             try {
                                 pendingSeek = false;
@@ -801,8 +905,7 @@ public final class EntryViewer extends Dialog {
         void complete() {
             releasePlayback();
             savedPosition = 0;
-            seek.setProgress(0);
-            position.setText("0:00 / " + durationLabel(duration));
+            showPosition(0);
             abandonFocus();
         }
 
@@ -813,9 +916,10 @@ public final class EntryViewer extends Dialog {
         }
 
         void releasePlayback() {
+            if (activePlayback != this) return;
+            activePlayback = null;
+            main.removeCallbacks(tick);
             generation++;
-            boolean wasPlaying = wantsPlay;
-            wantsPlay = false;
             if (prepared && !pendingSeek) {
                 try { savedPosition = isVideo ? video.getCurrentPosition() : audio.getCurrentPosition(); }
                 catch (IllegalStateException ignored) { /* Preserve the last known position. */ }
@@ -829,20 +933,14 @@ public final class EntryViewer extends Dialog {
                 video.setOnErrorListener(null);
                 video.stopPlayback();
             }
-            if (play != null) {
-                setPlayLabel();
-                seek.setEnabled(duration > 0);
-                if (duration > 0 && !seeking) {
-                    seek.setProgress(savedPosition);
-                    position.setText(durationLabel(savedPosition) + " / " + durationLabel(duration));
-                }
-            }
+            setPlayLabel();
+            seek.setEnabled(duration > 0);
+            if (duration > 0 && !seeking) showPosition(savedPosition);
             if (status.getText().toString().equals("Loading…")) status.setText("");
-            if (wasPlaying && !hasActivePlayback()) main.removeCallbacks(tick);
         }
 
         void setPlayLabel() {
-            String label = (wantsPlay ? "Pause " : "Play ") + (isVideo ? "video" : "audio");
+            String label = (activePlayback == this ? "Pause " : "Play ") + (isVideo ? "video" : "audio");
             play.setText(label);
             play.setContentDescription(label);
         }
@@ -852,18 +950,41 @@ public final class EntryViewer extends Dialog {
             try {
                 int current = isVideo ? video.getCurrentPosition() : audio.getCurrentPosition();
                 savedPosition = current;
-                seek.setProgress(current);
-                position.setText(durationLabel(current) + " / " + durationLabel(duration));
+                showPosition(current);
             } catch (IllegalStateException error) { fail("Playback stopped. Try Play again."); }
         }
     }
 
+    boolean editingMarker() { return markerDialog != null && markerDialog.isShowing(); }
+
+    MarkerDraft currentMarkerDraft() {
+        if (!editingMarker()) return null;
+        EditText label = markerDialog.findViewById(MARKER_LABEL_INPUT_ID);
+        markerDraft.label = label.getText().toString();
+        markerDraft.selectionStart = label.getSelectionStart();
+        markerDraft.selectionEnd = label.getSelectionEnd();
+        return markerDraft;
+    }
+
+    boolean restoreMarker(MarkerDraft draft, JSONObject audio) {
+        for (MediaCard card : cards) {
+            if (card.media != audio) continue;
+            showMarkerEditor(card, draft);
+            return true;
+        }
+        return false;
+    }
+
     private void editMarker(MediaCard card, JSONObject existing) {
         if (!live() || markerDialog != null) return;
-        final String markerId = existing == null ? UUID.randomUUID().toString() : existing.optString("id");
-        final long offsetMs = existing == null ? card.playbackPosition() : existing.optLong("offsetMs");
-        final long markedAt = System.currentTimeMillis();
-        final MarkerAddAttempt addAttempt = new MarkerAddAttempt();
+        showMarkerEditor(card, new MarkerDraft(projectUri, projectId, entry.optString("id"),
+                card.media, existing, existing == null ? card.playbackPosition() : existing.optLong("offsetMs")));
+    }
+
+    private void showMarkerEditor(MediaCard card, MarkerDraft draft) {
+        markerDraft = draft;
+        boolean unconfirmed = draft.submitting;
+        draft.submitting = false;
         stopPlayback();
         LinearLayout form = column();
         form.setPadding(dp(20), dp(4), dp(20), dp(12));
@@ -871,7 +992,7 @@ public final class EntryViewer extends Dialog {
         help.setLineSpacing(dp(3), 1);
         help.setPadding(0, 0, 0, dp(14));
         form.addView(help);
-        EditText label = new EditText(getContext());
+        EditText label = NoteFields.create(getContext());
         label.setId(MARKER_LABEL_INPUT_ID);
         label.setContentDescription("Marker label");
         label.setHint("Label (optional)");
@@ -888,90 +1009,67 @@ public final class EntryViewer extends Dialog {
         label.setBackground(inputBackground);
         label.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         label.setSingleLine(true);
-        label.setText(existing == null ? "" : existing.optString("label"));
-        label.setSelectAllOnFocus(true);
+        label.setText(draft.label);
+        NoteFields.limit(label, EntryAnnotations.LABEL_LENGTH);
+        if (draft.selectionStart >= 0 && draft.selectionEnd >= 0)
+            label.setSelection(draft.selectionStart, draft.selectionEnd);
+        else label.setSelectAllOnFocus(true);
+        if (unconfirmed) label.setError("Save not confirmed. Check this label before retrying.");
         form.addView(label, new LinearLayout.LayoutParams(-1, -2));
         AlertDialog.Builder builder = new AlertDialog.Builder(getContext())
-                .setCustomTitle(dialogTitle((existing == null ? "Marker at " : "Edit marker · ") + markerTime(offsetMs)))
-                .setView(form).setPositiveButton(existing == null ? "Add" : "Save", null)
+                .setCustomTitle(dialogTitle((draft.adding ? "Marker at " : "Edit marker · ") + markerTime(draft.target.offsetMs())))
+                .setView(form).setPositiveButton(draft.adding ? "Add" : "Save", null)
                 .setNegativeButton("Cancel", null);
-        if (existing != null) builder.setNeutralButton("Delete", null);
+        if (!draft.adding) builder.setNeutralButton("Delete", null);
         AlertDialog dialog = builder.create();
         markerDialog = dialog;
-        dialog.setOnDismissListener(ignored -> { if (markerDialog == dialog) markerDialog = null; });
+        dialog.setOnDismissListener(ignored -> {
+            if (markerDialog == dialog) {
+                markerDialog = null;
+                markerDraft = null;
+            }
+        });
         dialog.setOnShowListener(ignored -> {
             polishDialog(dialog);
             Button save = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
             save.setId(MARKER_SAVE_ID);
-            save.setContentDescription(existing == null ? "Add audio marker" : "Save audio marker");
+            save.setContentDescription(draft.adding ? "Add audio marker" : "Save audio marker");
             save.setOnClickListener(view -> {
-                String value = label.getText().toString();
-                if (value.length() > 200) { label.setError("Use 200 characters or fewer."); return; }
-                writeMarker(card, markerId, dialog, label, false, () -> {
-                    if (existing == null && !addAttempt.confirmed) {
-                        // A failed publication may already retain this add for recovery. Replay its
-                        // original intent before applying a label edited while the retry UI was open.
-                        if (addAttempt.originalLabel == null) addAttempt.originalLabel = value;
-                        JSONObject added = store.addAudioMarker(projectUri, entry.optString("id"), card.media.optString("id"),
-                                markerId, offsetMs, addAttempt.originalLabel, markedAt);
-                        addAttempt.confirmed = true;
-                        if (value.trim().equals(added.optString("label"))) return added;
-                    }
-                    // Once the add succeeds, retry only the rename: a failed rename may also have
-                    // been recovered, so replaying the initial add would now conflict with its label.
-                    return store.updateAudioMarker(projectUri, entry.optString("id"), card.media.optString("id"),
-                            markerId, value);
-                });
+                if (label.length() > EntryAnnotations.LABEL_LENGTH) { label.setError("Use 200 characters or fewer."); return; }
+                writeMarker(card, draft, dialog, label, false);
             });
-            if (existing != null) {
+            if (!draft.adding) {
                 Button delete = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
                 delete.setId(MARKER_DELETE_ID);
                 delete.setContentDescription("Delete audio marker");
-                delete.setOnClickListener(view -> writeMarker(card, markerId, dialog, label, true, () -> {
-                    store.deleteAudioMarker(projectUri, entry.optString("id"), card.media.optString("id"), markerId);
-                    return null;
-                }));
+                delete.setOnClickListener(view -> writeMarker(card, draft, dialog, label, true));
             }
         });
         dialog.show();
     }
 
-    private interface MarkerWrite { JSONObject run() throws IOException; }
-
-    /** Accessed only by the annotation executor for one marker dialog. */
-    private static final class MarkerAddAttempt {
-        String originalLabel;
-        boolean confirmed;
-    }
-
-    private void writeMarker(MediaCard card, String markerId, AlertDialog dialog, EditText label,
-                             boolean deleting, MarkerWrite write) {
-        if (!live() || markerDialog != dialog) return;
+    private void writeMarker(MediaCard card, MarkerDraft draft, AlertDialog dialog, EditText label, boolean deleting) {
+        if (!live() || markerDialog != dialog || draft.submitting) return;
+        String value = label.getText().toString();
+        ProjectStore.MarkerTarget before = draft.beginSubmission(value, deleting);
         setMarkerEditingEnabled(dialog, label, false);
         card.markerStatus.setText(deleting ? "Deleting marker…" : "Saving marker…");
-        edits.execute(() -> {
+        ProjectStore.EDITS.execute(() -> {
             try {
-                JSONObject saved = write.run();
+                JSONObject saved = draft.write(store, before, value, deleting);
                 editCompletion.post(() -> {
                     // A replacement Activity must also learn about edits accepted by the old viewer.
-                    activity.getApplicationContext().sendBroadcast(new Intent(ProjectPublisher.ACTION_MEDIA_SAVED)
-                            .setPackage(activity.getPackageName()).putExtra("entryId", entry.optString("id"))
-                            .putExtra("projectUri", projectUri.toString()));
+                    CaptureUpdates.entrySaved(activity, projectUri, entry.optString("id"));
                     if (live()) {
                         JSONArray markers = new JSONArray();
-                        JSONArray previous = card.media.optJSONArray("markers");
+                        JSONArray previous = card.displayedMarkers;
                         if (previous != null) for (int i = 0; i < previous.length(); i++) {
                             JSONObject marker = previous.optJSONObject(i);
-                            if (marker != null && !markerId.equals(marker.optString("id"))) markers.put(marker);
+                            if (marker != null && !draft.id.equals(marker.optString("id"))) markers.put(marker);
                         }
                         if (saved != null) markers.put(saved);
-                        try {
-                            card.media.put("markers", markers);
-                            card.renderMarkers();
-                            card.markerStatus.setText(deleting ? "Marker deleted" : "Marker saved");
-                        } catch (org.json.JSONException error) {
-                            card.markerStatus.setText("Saved. Reopen this entry to refresh markers.");
-                        }
+                        card.renderMarkers(markers);
+                        card.markerStatus.setText(deleting ? "Marker deleted" : "Marker saved");
                         dialog.dismiss();
                     }
                     // The host may already have dismissed this viewer while publication was running.
@@ -980,9 +1078,10 @@ public final class EntryViewer extends Dialog {
             } catch (Exception error) {
                 editCompletion.post(() -> {
                     if (!live() || markerDialog != dialog) return;
+                    draft.submitting = false;
                     setMarkerEditingEnabled(dialog, label, true);
                     label.setError(errorText(error));
-                    card.markerStatus.setText("Unable to save this change. Your label is still here for retry.");
+                    card.markerStatus.setText("Save not confirmed. Your label is still here for retry.");
                 });
             }
         });
@@ -1202,6 +1301,10 @@ public final class EntryViewer extends Dialog {
         try { return DateTimeFormatter.ofPattern("MMM d · HH:mm:ss", Locale.getDefault())
                 .withZone(ZoneId.systemDefault()).format(Instant.parse(value)); }
         catch (RuntimeException ignored) { return value.isEmpty() ? "Capture time unavailable" : value; }
+    }
+
+    private static int playbackMillis(long milliseconds) {
+        return (int) Math.max(0, Math.min(Integer.MAX_VALUE, milliseconds));
     }
 
     private static String durationLabel(long milliseconds) {

@@ -1,5 +1,7 @@
 package com.fieldnote.app;
 
+import static com.fieldnote.app.ProjectFiles.folderLabel;
+
 import android.Manifest;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
@@ -27,6 +29,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Parcelable;
 import android.provider.DocumentsContract;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -37,17 +40,20 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.animation.PathInterpolator;
 import android.text.InputType;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.ScrollView;
@@ -62,12 +68,19 @@ import java.io.IOException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /** Native notebook UI for working project folders and legacy imports. */
 public class MainActivity extends Activity {
@@ -76,6 +89,9 @@ public class MainActivity extends Activity {
     private static final int PERMISSION_MIC = 50, PERMISSION_CAMERA = 51, PERMISSION_LOCATION = 52, PERMISSION_FLOATING = 53;
     private static final int PERMISSION_WATCH = 54;
     private static final long HOLD_DELAY_MS = 180;
+    private static final long CAPTURE_REFRESH_MS = 250;
+    private static final int TAG_PAGE_SIZE = 20;
+    private static final int MIC_TARGET_DP = 96;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final ExecutorService localIo = Executors.newSingleThreadExecutor();
@@ -84,23 +100,47 @@ public class MainActivity extends Activity {
     private ProjectStore store;
     private Uri projectUri;
     private Uri notesFilterProject;
+    private String notesProjectId;
     private JSONObject project;
-    private JSONArray stagedEntries = new JSONArray();
-    private Uri stagedProject;
+    private ProjectStore.VerifiedView verifiedView;
+    private ProjectStore.PendingSnapshot staged;
+    private ZoneId notesZone;
+    private Locale notesLocale;
     private volatile long pendingRefreshGeneration;
-    private long observedPublicationGeneration = -1;
+    private ProjectPublisher.Snapshot observedPublication;
     private boolean dark, destroyed, newestFirst = true, receiverRegistered, visible, resumed, projectOperation, projectLoading;
-    private int background, panel, ink, muted, accent, buttonInk, border, recordingColor, preferredMicSize;
-    private LinearLayout root, entryList, capturePanel, capturePage, listPage, recentCard;
+    private int background, panel, ink, muted, accent, buttonInk, border, recordingColor;
+    private int preferredMicSize, preferredMicSpacing, preferredTitleHeight;
+    private boolean shortProjectLabels;
+    private View recentHandle;
+    private LinearLayout root, projectHeader, capturePanel, capturePage, listPage, notesHeading;
+    private RecentNoteCard recentCard;
+    private RecentTarget recentTarget;
     private TextView projectTitle, recordStatus, recordTitle, recordHelp, attachNotice, countLabel;
-    private TextView recentTitle, recentPreview;
-    private Button closeNotesButton, markerButton, markersFilter, finishProjectButton;
+    private enum SaveAction { NONE, RETRY, REVIEW }
+    private SaveAction saveAction = SaveAction.NONE;
+    private TextView recentTitle, recentPreview, browseHint;
+    private Button closeNotesButton, markerButton, clearNoteFilters, finishProjectButton;
     private EditText notesSearch;
     private LinearLayout searchControls, tagFilters;
+    private HorizontalScrollView tagScroll;
+    private List<String> noteTags = Collections.emptyList();
+    private int renderedTags;
     private String searchQuery = "", selectedTag = "", observedMarkerKey, observedMarkerError;
     private boolean markersOnly;
     private int observedMarkerCount;
     private NotesScrollView notesScroll;
+    private ListView entryList;
+    private final NoteRows noteRows = new NoteRows();
+    private NotePosition savedNotePosition;
+    private boolean notePositionPending;
+    private DateTimeFormatter noteDay, noteTime;
+    private List<JSONObject> allNotes = Collections.emptyList();
+    private List<JSONObject> matchingNotes = Collections.emptyList();
+    private NoteEntries.Filter displayedFilter;
+    private NoteEntries.SearchText searchText;
+    private Future<?> searchPreparation;
+    private boolean notesDirty = true, tagsDirty = true;
     private FrameLayout pages;
     private FrameLayout notesLayer;
     private ValueAnimator notesAnimator;
@@ -111,21 +151,58 @@ public class MainActivity extends Activity {
     private android.window.OnBackInvokedCallback notesBackCallback;
     private Uri pendingImportSource, attemptedUpgrade;
     private EntryViewer entryViewer;
+    private MarkerDraft restoredMarker;
+    private AlertDialog unavailableMarker;
     private AlertDialog noteDialog;
+    private AlertDialog recordingDialog;
+    private AlertDialog projectNameDialog;
+    private final List<AlertDialog> prompts = new ArrayList<>();
+    private Future<?> projectListLoad;
+    private ProjectChoices preparedProjects;
+    private int projectListGeneration;
+    private TextView noteDestination;
     private AlertDialog settingsDialog;
+    private AlertDialog recoveryDialog;
+    private Future<?> captureReview;
     private SpeechModel pendingSpeechModel;
     private TranscriptionSettings transcriptionSettings;
-    private final Runnable refreshModelSettings = this::refreshTranscriptionSettings;
-    // An install can finish while its settings page is closed or recreated.
-    private static ModelInstall modelInstall;
+    private static final Set<TranscriptionSettings> modelPages = Collections.newSetFromMap(new WeakHashMap<>());
+    private static ModelOperation modelOperation;
     private AlertDialog watchDialog;
     private AlertDialog filesDialog;
     private InlineCamera inlineCamera;
     private FrameLayout inlineCameraContainer;
-    private Uri pendingTextProject, pendingCameraProject;
-    private String pendingTextEntry;
-    private boolean resumeCameraPermission, pendingCameraHeld;
-    private String activeNoteEntryId;
+    private record DeferredCapture(Uri destination, String projectId, String mode, String entryId, boolean held,
+                                   boolean metadataAllowed) {
+        static DeferredCapture restore(Bundle saved) {
+            String textProject = saved.getString("pendingTextProject");
+            String destination = textProject != null ? textProject : saved.getString("pendingCameraProject");
+            String mode = textProject != null ? "text" : saved.getString("pendingCameraMode");
+            if (destination == null || mode == null) return null;
+            String projectId = saved.getString("pendingCaptureProjectId", saved.getString("notesProjectId"));
+            return new DeferredCapture(Uri.parse(destination), projectId, mode,
+                    saved.getString(textProject != null ? "pendingTextEntry" : "pendingCameraEntry"),
+                    saved.getBoolean("pendingCameraHeld"), saved.getBoolean("pendingCameraMetadata"));
+        }
+
+        void save(Bundle out) {
+            out.putString("pendingCaptureProjectId", projectId);
+            if ("text".equals(mode)) {
+                out.putString("pendingTextProject", destination.toString());
+                out.putString("pendingTextEntry", entryId);
+            } else {
+                out.putString("pendingCameraProject", destination.toString());
+                out.putString("pendingCameraMode", mode);
+                out.putString("pendingCameraEntry", entryId);
+                out.putBoolean("pendingCameraHeld", held);
+                out.putBoolean("pendingCameraMetadata", metadataAllowed);
+            }
+        }
+    }
+    private DeferredCapture deferredCapture;
+    private record NoteTarget(Uri destination, String projectId, String name, String entryId,
+                              boolean editing, boolean hasMedia, ProjectStore.EntryOrigin origin) {}
+    private NoteTarget activeNote;
     private String finishingTextToken;
     private String textRecordingKey;
     private Bundle restoredNote;
@@ -137,15 +214,17 @@ public class MainActivity extends Activity {
     private float touchStartX, touchStartY;
     private String pendingMicAction;
     private Uri pendingMicProject;
+    private String pendingMicSession;
+    private boolean pendingVideoMetadata;
     private int pendingGestureMarkers;
     private String pendingGestureMarkerEntry;
     private Uri pendingGestureMarkerProject;
-    private int pendingPhotoCount;
-    private Uri pendingPhotoProject;
-    private String pendingPhotoEntry;
-    private String nextEntryId, pendingName, pendingCameraMode, pendingCameraEntry;
+    private record PhotoRequest(Uri project, String entry, boolean metadataAllowed) {}
+    private final ArrayDeque<PhotoRequest> pendingPhotos = new ArrayDeque<>();
+    private String nextEntryId, pendingName;
+    private ProjectStore.EntryOrigin nextEntryOrigin;
     private RecordingService.State observedState;
-    private String observedError;
+    private RecordingService.Snapshot observedError;
     private volatile long refreshGeneration;
     // A launch request is consumed before capture starts, never replayed on ordinary resume.
     private static final int QUICK_NONE = 0, QUICK_RECORD = 1, QUICK_FLOATING = 2;
@@ -167,18 +246,14 @@ public class MainActivity extends Activity {
             }
             updateRecording();
             if (ProjectPublisher.ACTION_MEDIA_SAVED.equals(intent.getAction())) refreshProject();
-            if (ProjectPublisher.ACTION_STATE.equals(intent.getAction())) refreshPendingEntries();
             if (AudioTranscriptionJob.ACTION_TRANSCRIPT_UPDATED.equals(intent.getAction()) && projectUri != null
-                    && projectUri.toString().equals(intent.getStringExtra("projectUri"))) refreshPendingEntries();
+                    && projectUri.toString().equals(intent.getStringExtra("projectUri"))) {
+                if (!projectOperation && quickMode == QUICK_NONE && store.cacheNeedsRefresh(projectUri)) refreshProject();
+                else refreshPendingEntries();
+            }
         }
     };
-    private final Runnable ticker = new Runnable() {
-        @Override public void run() {
-            if (destroyed) return;
-            updateRecording();
-            main.postDelayed(this, 250);
-        }
-    };
+    private final Runnable ticker = this::updateRecording;
 
     @Override public void onCreate(Bundle savedInstanceState) {
         preferences = getSharedPreferences("fieldnote", MODE_PRIVATE);
@@ -187,43 +262,50 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         SpeechModels.clearInterruptedInstalls(this);
         store = new ProjectStore(this);
+        io.execute(store::clearInterruptedArchiveWork);
         projectUri = store.currentProject();
         notesFilterProject = projectUri;
         if (savedInstanceState != null) {
             pendingName = savedInstanceState.getString("pendingName");
-            nextEntryId = savedInstanceState.getString("nextEntryId");
-            pendingCameraMode = savedInstanceState.getString("pendingCameraMode");
-            pendingCameraEntry = savedInstanceState.getString("pendingCameraEntry");
+            boolean sameProject = projectUri != null && projectUri.toString().equals(savedInstanceState.getString("notesProject"));
+            if (sameProject) {
+                nextEntryId = savedInstanceState.getString("nextEntryId");
+                nextEntryOrigin = readEntryOrigin(savedInstanceState);
+                notesProjectId = savedInstanceState.getString("notesProjectId");
+                String noteId = savedInstanceState.getString("readingNote");
+                if (noteId != null) savedNotePosition = new NotePosition(noteId,
+                        savedInstanceState.getInt("readingIndex"), savedInstanceState.getInt("readingOffset"));
+            }
+            deferredCapture = DeferredCapture.restore(savedInstanceState);
             // Restore old Notebook snapshots as the notes sheet; obsolete Files snapshots return to Record.
             int oldTab = savedInstanceState.getInt("activeTab", 0);
             boolean oldFiles = savedInstanceState.getInt("pageTab", oldTab == 2 ? 1 : 0) == 1;
             notesExpanded = !oldFiles && savedInstanceState.getBoolean("notesExpanded",
                     !savedInstanceState.containsKey("pageTab") && oldTab == 1);
-            searchQuery = savedInstanceState.getString("searchQuery", "");
-            selectedTag = savedInstanceState.getString("selectedTag", "");
-            markersOnly = savedInstanceState.getBoolean("markersOnly");
+            newestFirst = savedInstanceState.getBoolean("newestFirst", true);
+            if (sameProject) {
+                searchQuery = savedInstanceState.getString("searchQuery", "");
+                selectedTag = savedInstanceState.getString("selectedTag", "");
+                markersOnly = savedInstanceState.getBoolean("markersOnly");
+            }
             String importSource = savedInstanceState.getString("pendingImportSource");
             if (importSource != null) pendingImportSource = Uri.parse(importSource);
             pendingSpeechModel = SpeechModel.fromId(savedInstanceState.getString("pendingSpeechModel"));
             String upgrade = savedInstanceState.getString("attemptedUpgrade");
             if (upgrade != null) attemptedUpgrade = Uri.parse(upgrade);
             restoredNote = savedInstanceState.getBundle("noteDraft");
-            String pendingText = savedInstanceState.getString("pendingTextProject");
-            if (pendingText != null) pendingTextProject = Uri.parse(pendingText);
-            pendingTextEntry = savedInstanceState.getString("pendingTextEntry");
-            String pendingCamera = savedInstanceState.getString("pendingCameraProject");
-            if (pendingCamera != null) pendingCameraProject = Uri.parse(pendingCamera);
-            resumeCameraPermission = savedInstanceState.getBoolean("resumeCameraPermission");
+            Bundle marker = savedInstanceState.getBundle("markerDraft");
+            if (marker != null) restoredMarker = new MarkerDraft(marker);
             finishingTextToken = savedInstanceState.getString("finishingTextToken");
             textRecordingKey = savedInstanceState.getString("textRecordingKey");
             pendingMicAction = savedInstanceState.getString("pendingMicAction");
+            pendingMicSession = savedInstanceState.getString("pendingMicSession");
             pendingGestureMarkers = savedInstanceState.getInt("pendingGestureMarkers");
             pendingGestureMarkerEntry = savedInstanceState.getString("pendingGestureMarkerEntry");
             String markerProject = savedInstanceState.getString("pendingGestureMarkerProject");
             if (markerProject != null) pendingGestureMarkerProject = Uri.parse(markerProject);
             String micProject = savedInstanceState.getString("pendingMicProject");
             if (micProject != null) pendingMicProject = Uri.parse(micProject);
-            pendingCameraHeld = savedInstanceState.getBoolean("pendingCameraHeld");
             permissionRequest = savedInstanceState.getBoolean("permissionRequest");
             quickMode = savedInstanceState.getInt("quickMode", QUICK_NONE);
             quickPermission = savedInstanceState.getBoolean("quickPermission");
@@ -238,7 +320,8 @@ public class MainActivity extends Activity {
         RecordingShortcuts.publish(this);
         if (savedInstanceState == null) acceptQuickIntent(getIntent());
         else if (quickMode != QUICK_NONE) resolveQuickProject();
-        if (quickMode == QUICK_NONE) refreshProject();
+        else if (savedInstanceState.containsKey("projectNameDraft"))
+            newProjectDialog(savedInstanceState.getParcelable("projectNameDraft"));
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -250,10 +333,12 @@ public class MainActivity extends Activity {
         int mode = RecordingShortcuts.isRecordIntent(this, intent) ? QUICK_RECORD
                 : RecordingShortcuts.isOverlayIntent(this, intent) ? QUICK_FLOATING : QUICK_NONE;
         if (mode == QUICK_NONE) return;
-        setIntent(new Intent(this, MainActivity.class).setAction(Intent.ACTION_MAIN));
+        if (getIntent() == intent) setIntent(new Intent(this, MainActivity.class).setAction(Intent.ACTION_MAIN));
         if (quickMode != QUICK_NONE) return; // Repeated launcher taps coalesce.
         if (projectOperation || cameraWorkPending() || FloatingRecorderService.isBusyForHandoff() || permissionRequest
-                || (noteDialog != null && noteDialog.isShowing()) || restoredNote != null) {
+                || (noteDialog != null && noteDialog.isShowing()) || restoredNote != null
+                || (projectNameDialog != null && projectNameDialog.isShowing())
+                || restoredMarker != null || (entryViewer != null && entryViewer.editingMarker())) {
             toast("Finish the current capture or editor before quick recording.");
             return;
         }
@@ -262,10 +347,9 @@ public class MainActivity extends Activity {
             toast("Finish the current recording first.");
             return;
         }
-        if (settingsDialog != null) settingsDialog.dismiss();
-        if (filesDialog != null) filesDialog.dismiss();
-        if (entryViewer != null) entryViewer.dismiss();
+        cancelDeferredCamera();
         quickMode = mode;
+        dismissReadOnlyDialogs();
         // An existing capture keeps its identity and project, regardless of newer projects.
         quickProject = RecordingService.isRecording() ? capture.projectUri : null;
         quickExistingEntry = RecordingService.isRecording() ? capture.entryId : null;
@@ -304,10 +388,12 @@ public class MainActivity extends Activity {
                     projectLoading = false;
                     quickProject = destination;
                     quickReady = true;
+                    if (!destination.equals(projectUri)) resetProjectTargets();
                     projectUri = destination;
-                    project = ready;
+                    updateProjectIndex(ready);
                     store.setCurrentProject(destination);
                     renderEntries();
+                    refreshPendingEntries();
                     continueQuickCapture();
                 });
             } catch (Exception failure) {
@@ -329,6 +415,28 @@ public class MainActivity extends Activity {
         quickExistingEntry = null;
         quickReady = quickResolving = quickPermission = overlayPermissionRequest = false;
         ++quickGeneration;
+        updateMotionControls();
+    }
+
+    private void cancelPendingPickerAndCamera() {
+        cancelProjectList();
+        if (deferredCapture != null && !"text".equals(deferredCapture.mode)) deferredCapture = null;
+    }
+
+    private void cancelDeferredCamera() {
+        cancelPendingPickerAndCamera();
+        if ("video".equals(pendingMicAction)) {
+            pendingMicAction = null;
+            pendingMicProject = null;
+        }
+    }
+
+    private void cancelCaptureForNavigation() {
+        cancelDeferredCamera();
+        if (quickMode != QUICK_NONE) {
+            cancelQuickCapture();
+            refreshProject();
+        }
     }
 
     private void continueQuickCapture() {
@@ -378,7 +486,7 @@ public class MainActivity extends Activity {
             Uri destination = quickProject;
             cancelQuickCapture();
             if (inlineCamera != null) inlineCamera.releaseHardware();
-            if (FloatingRecorderService.show(this, destination)) moveTaskToBack(true);
+            if (FloatingRecorderService.show(this, destination, project.optString("id"))) moveTaskToBack(true);
             return;
         }
         if (FloatingRecorderService.isShowing()) {
@@ -403,10 +511,10 @@ public class MainActivity extends Activity {
         }
         Uri destination = quickProject;
         cancelQuickCapture();
-        nextEntryId = null;
+        clearAttachment();
         updateAttachmentNotice();
         stopPlayers();
-        RecordingService.start(this, destination, UUID.randomUUID().toString());
+        RecordingService.start(this, destination, UUID.randomUUID().toString(), project.optString("id"));
         RecordingService.lock(this);
         updateRecording();
     }
@@ -426,7 +534,8 @@ public class MainActivity extends Activity {
     }
 
     private void buildUi() {
-        root = column();
+        boolean compact = getResources().getConfiguration().screenHeightDp <= 640;
+        root = new NotebookLayout(this);
         root.setBackgroundColor(background);
         root.setPadding(dp(20), dp(8), dp(20), dp(8));
         if (Build.VERSION.SDK_INT >= 35) {
@@ -436,6 +545,8 @@ public class MainActivity extends Activity {
             });
         }
         setContentView(root);
+        projectHeader = column();
+        root.addView(projectHeader);
         LinearLayout top = row();
         TextView brand = text("Fieldnote", 20, ink);
         brand.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -472,7 +583,7 @@ public class MainActivity extends Activity {
         settings.setContentDescription("Settings");
         settings.setOnClickListener(v -> settings());
         top.addView(settings, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        root.addView(top);
+        projectHeader.addView(top);
         LinearLayout projectBar = row();
         projectBar.setGravity(Gravity.CENTER_VERTICAL);
         projectTitle = text("Choose project  ⌄", 18, ink);
@@ -494,21 +605,34 @@ public class MainActivity extends Activity {
         newProject.setTextColor(accent);
         newProject.setMinHeight(dp(52));
         newProject.setMinimumHeight(dp(52));
+        int projectWidth = getResources().getDisplayMetrics().widthPixels - root.getPaddingLeft() - root.getPaddingRight();
+        shortProjectLabels = projectTitle.getPaint().measureText(projectTitle.getText().toString())
+                + newProject.getPaint().measureText(newProject.getText().toString()) + projectSpace.getMarginEnd()
+                + projectTitle.getPaddingLeft() + projectTitle.getPaddingRight()
+                + newProject.getPaddingLeft() + newProject.getPaddingRight() > projectWidth;
+        if (shortProjectLabels) {
+            projectTitle.setText("Projects ⌄");
+            projectTitle.setPadding(dp(10), dp(4), dp(10), dp(4));
+            newProject.setText("New");
+            newProject.setContentDescription("New project");
+        }
         newProject.setOnClickListener(v -> newProjectDialog());
         projectBar.addView(newProject, new LinearLayout.LayoutParams(-2, -2));
-        margin(projectBar, 12, 10);
+        LinearLayout.LayoutParams projectRow = new LinearLayout.LayoutParams(-1, -2);
+        projectRow.setMargins(0, dp(compact ? 6 : 12), 0, dp(compact ? 6 : 10));
+        projectHeader.addView(projectBar, projectRow);
         attachNotice = text("", 12, accent);
         attachNotice.setPadding(dp(10), dp(8), dp(10), dp(8));
         attachNotice.setBackground(shape(panel, 8, border));
         attachNotice.setVisibility(View.GONE);
-        attachNotice.setOnClickListener(v -> { nextEntryId = null; updateAttachmentNotice(); });
-        root.addView(attachNotice);
+        attachNotice.setOnClickListener(v -> { clearAttachment(); updateAttachmentNotice(); });
+        projectHeader.addView(attachNotice);
 
         pages = new FrameLayout(this);
         pages.setId(R.id.capture_pages);
         pages.setClipChildren(false);
         root.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
-        capturePage = column();
+        capturePage = new CapturePage(this, compact);
         capturePage.setClipChildren(false);
         pages.addView(capturePage, new FrameLayout.LayoutParams(-1, -1));
         FrameLayout recordSurface = new FrameLayout(this);
@@ -527,8 +651,14 @@ public class MainActivity extends Activity {
         recordStatus.setBackground(shape(background, 8, Color.TRANSPARENT));
         recordStatus.setElevation(dp(2));
         recordStatus.setOnClickListener(v -> {
-            ProjectPublisher.Snapshot save = ProjectPublisher.snapshot();
-            if (save.error != null && !save.error.isEmpty()) retryPending();
+            if (touching || RecordingService.isBusy() || cameraWorkPending() || projectOperation
+                    || projectLoading || quickMode != QUICK_NONE || permissionRequest) return;
+            if (saveAction == SaveAction.RETRY) retryPending();
+            else if (saveAction == SaveAction.REVIEW && hasOlderSaves()) {
+                cancelCaptureForNavigation();
+                showSettingsPage(SettingsPage.STORAGE);
+                reviewUnsavedCaptures();
+            }
         });
         recordStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         capturePanel.addView(recordStatus);
@@ -541,23 +671,29 @@ public class MainActivity extends Activity {
                 Math.round(getResources().getDisplayMetrics().heightPixels * .39f)));
         preferredMicSize = size;
         LinearLayout.LayoutParams recordLayout = new LinearLayout.LayoutParams(size, size);
-        recordLayout.setMargins(0, dp(14), 0, dp(14));
+        preferredMicSpacing = dp(compact ? 6 : 14);
+        recordLayout.setMargins(0, preferredMicSpacing, 0, preferredMicSpacing);
         capturePanel.addView(recordButton, recordLayout);
         recordTitle = text("Hold to record", 22, ink);
         recordTitle.setId(R.id.record_title);
         recordTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         recordTitle.setGravity(Gravity.CENTER);
+        recordTitle.setMaxLines(1);
+        preferredTitleHeight = recordTitle.getPaint().getFontMetricsInt(null);
+        recordTitle.setAutoSizeTextTypeUniformWithConfiguration(12, 22, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
         capturePanel.addView(recordTitle);
         recordHelp = text("Slide to a feature · return to center", 12, muted);
         recordHelp.setGravity(Gravity.CENTER);
         recordHelp.setMaxLines(1);
         recordHelp.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        recordHelp.setPadding(0, dp(9), 0, dp(8));
+        recordHelp.setPadding(0, dp(compact ? 4 : 9), 0, dp(compact ? 4 : 8));
         capturePanel.addView(recordHelp);
         markerButton = smallButton("◇  Mark moment");
         markerButton.setId(R.id.add_marker);
         markerButton.setEnabled(false);
         markerButton.setTextSize(13);
+        markerButton.setMaxLines(1);
+        markerButton.setEllipsize(android.text.TextUtils.TruncateAt.END);
         markerButton.setContentDescription("Add an audio marker at this moment");
         markerButton.setOnClickListener(v -> {
             if (!RecordingService.addMarker(this)) toast("Start recording to mark a moment.");
@@ -590,19 +726,19 @@ public class MainActivity extends Activity {
             }
         });
         recentCard = new RecentNoteCard(this, this::showAllNotes);
-        ((RecentNoteCard) recentCard).setDragListener(notesDragListener(true));
+        recentCard.setDragListener(notesDragListener(true));
         recentCard.setOrientation(LinearLayout.VERTICAL);
         recentCard.setId(R.id.recent_note_card);
-        recentCard.setPadding(dp(18), dp(10), dp(18), dp(14));
+        recentCard.setMinimumHeight(dp(48));
+        recentCard.setGravity(Gravity.CENTER_VERTICAL);
         recentCard.setBackground(touchSurface(panel, 22, border));
         recentCard.setClickable(true);
         recentCard.setFocusable(true);
-        View handle = new View(this);
-        handle.setBackground(shape(dark ? Color.parseColor("#597593") : Color.parseColor("#A3BAD4"), 2, Color.TRANSPARENT));
+        recentHandle = new View(this);
+        recentHandle.setBackground(shape(dark ? Color.parseColor("#597593") : Color.parseColor("#A3BAD4"), 2, Color.TRANSPARENT));
         LinearLayout.LayoutParams handleLayout = new LinearLayout.LayoutParams(dp(30), dp(3));
         handleLayout.gravity = Gravity.CENTER_HORIZONTAL;
-        handleLayout.bottomMargin = dp(11);
-        recentCard.addView(handle, handleLayout);
+        recentCard.addView(recentHandle, handleLayout);
         recentTitle = text("Your latest note", 15, ink);
         recentTitle.setId(R.id.recent_note_title);
         recentTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -615,12 +751,12 @@ public class MainActivity extends Activity {
         recentPreview.setPadding(0, dp(5), 0, 0);
         recentCard.addView(recentTitle);
         recentCard.addView(recentPreview);
-        TextView browseHint = text("Swipe up for all notes  ↑", 11, accent);
-        browseHint.setPadding(0, dp(7), 0, 0);
+        browseHint = text("Swipe up for all notes  ↑", 11, accent);
+        browseHint.setMaxLines(1);
+        browseHint.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        browseHint.setPadding(0, dp(compact ? 3 : 7), 0, 0);
         recentCard.addView(browseHint);
-        LinearLayout.LayoutParams recentLayout = new LinearLayout.LayoutParams(-1, -2);
-        recentLayout.setMargins(0, dp(8), 0, dp(8));
-        capturePage.addView(recentCard, recentLayout);
+        capturePage.addView(recentCard, new LinearLayout.LayoutParams(-1, -2));
 
         listPage = column();
         listPage.setId(R.id.notes_sheet);
@@ -629,35 +765,51 @@ public class MainActivity extends Activity {
         notesLayer = new FrameLayout(this);
         notesLayer.addView(listPage, new FrameLayout.LayoutParams(-1, -1));
         pages.addView(notesLayer, new FrameLayout.LayoutParams(-1, -1));
-        closeNotesButton = smallButton("↓  Back to Record · swipe down");
+        closeNotesButton = smallButton(shortProjectLabels ? "↓  Back to Record" : "↓  Back to Record · swipe down");
         closeNotesButton.setId(R.id.close_notes);
         closeNotesButton.setOnClickListener(v -> closeNotes());
         listPage.addView(closeNotesButton, new LinearLayout.LayoutParams(-1, dp(44)));
-        LinearLayout heading = row();
+        notesHeading = row();
         countLabel = text("All notes", 17, ink);
         countLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         countLabel.setGravity(Gravity.CENTER_VERTICAL);
-        heading.addView(countLabel, new LinearLayout.LayoutParams(0, dp(44), 1));
-        Button sort = smallButton("Newest first ↓");
+        countLabel.setMaxLines(1);
+        countLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        countLabel.setAutoSizeTextTypeUniformWithConfiguration(10, 17, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        notesHeading.addView(countLabel, new LinearLayout.LayoutParams(0, -1, 1));
+        Button sort = smallButton(sortLabel());
         sort.setTextSize(11);
+        if (shortProjectLabels) sort.setPadding(dp(4), 0, dp(4), 0);
         sort.setBackgroundColor(Color.TRANSPARENT);
-        sort.setOnClickListener(v -> { newestFirst = !newestFirst; sort.setText(newestFirst ? "Newest first ↓" : "Oldest first ↑"); renderEntries(); });
-        heading.addView(sort, new LinearLayout.LayoutParams(dp(122), dp(44)));
-        listPage.addView(heading);
+        sort.setOnClickListener(v -> {
+            newestFirst = !newestFirst;
+            sort.setText(sortLabel());
+            filtersChanged();
+        });
+        notesHeading.addView(sort, new LinearLayout.LayoutParams(dp(122), -1));
+        listPage.addView(notesHeading, new LinearLayout.LayoutParams(-1, dp(44)));
         searchControls = column();
-        notesSearch = new EditText(this);
+        notesSearch = NoteFields.create(this);
         notesSearch.setId(R.id.notes_search);
         notesSearch.setSingleLine(true);
         notesSearch.setTextSize(15);
         notesSearch.setTextColor(ink);
         notesSearch.setHintTextColor(muted);
-        notesSearch.setHint("Search notes and transcripts…");
+        notesSearch.setHint(shortProjectLabels ? "Search notes…" : "Search notes and transcripts…");
         notesSearch.setBackground(shape(panel, 16, border));
-        notesSearch.setPadding(dp(16), dp(10), dp(16), dp(10));
+        int searchPadding = dp(shortProjectLabels ? 4 : 10);
+        notesSearch.setPadding(dp(16), searchPadding, dp(16), searchPadding);
         notesSearch.setContentDescription("Search notes, transcripts, tags and audio markers");
         notesSearch.setInputType(InputType.TYPE_CLASS_TEXT);
         notesSearch.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        notesSearch.setSaveEnabled(false);
         notesSearch.setText(searchQuery);
+        NoteFields.limit(notesSearch, EntryAnnotations.TEXT_LENGTH);
+        notesSearch.setSelection(notesSearch.length());
+        notesSearch.setOnFocusChangeListener((v, focused) -> {
+            if (focused) prepareSearch();
+            else if (searchQuery.isEmpty()) releaseSearch();
+        });
         notesSearch.setOnEditorActionListener((v, action, event) -> {
             if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) return false;
             hideSearchKeyboard();
@@ -666,29 +818,47 @@ public class MainActivity extends Activity {
         notesSearch.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (searchQuery.contentEquals(s)) return;
                 searchQuery = s.toString();
-                renderEntries();
-                if (notesScroll != null) notesScroll.scrollTo(0, 0);
+                filtersChanged();
             }
             public void afterTextChanged(Editable value) {}
         });
         searchControls.addView(notesSearch, new LinearLayout.LayoutParams(-1, dp(50)));
-        HorizontalScrollView filters = new HorizontalScrollView(this);
-        filters.setHorizontalScrollBarEnabled(false);
+        tagScroll = new HorizontalScrollView(this);
+        tagScroll.setHorizontalScrollBarEnabled(false);
         tagFilters = row();
-        filters.addView(tagFilters);
-        searchControls.addView(filters, new LinearLayout.LayoutParams(-1, dp(48)));
+        tagScroll.addView(tagFilters);
+        tagScroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+            if (x > oldX && x + 2 * view.getWidth() >= tagFilters.getWidth()) appendTags();
+        });
+        tagFilters.addOnLayoutChangeListener((view, left, topY, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (renderedTags < noteTags.size() && view.getWidth() <= tagScroll.getWidth()) {
+                view.post(() -> {
+                    if (view.isShown() && view.getWidth() <= tagScroll.getWidth()) appendTags();
+                });
+            }
+        });
+        searchControls.addView(tagScroll, new LinearLayout.LayoutParams(-1, dp(48)));
         listPage.addView(searchControls);
         notesScroll = new NotesScrollView(this, this::closeNotes);
         notesScroll.setDragListener(notesDragListener(false));
         notesScroll.setId(R.id.notes_scroll);
-        notesScroll.setFillViewport(true);
-        entryList = column();
-        entryList.setId(R.id.entry_list);
-        notesScroll.addView(entryList);
+        entryList = notesScroll.entries;
+        entryList.addOnLayoutChangeListener((view, left, listTop, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (project != null && entryList.getChildCount() > 0) {
+                notePositionPending = false;
+                savedNotePosition = null;
+            }
+        });
         listPage.addView(notesScroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        updateAttachmentNotice();
         renderPage();
+        renderEntries();
+    }
+
+    private String sortLabel() {
+        if (shortProjectLabels) return newestFirst ? "Newest ↓" : "Oldest ↑";
+        return newestFirst ? "Newest first ↓" : "Oldest first ↑";
     }
 
     private void showRecord() {
@@ -701,6 +871,7 @@ public class MainActivity extends Activity {
         if (touching) return; // A held mic must retain its release event, including with a second finger.
         if (cameraWorkPending()) { toast("Finish the camera capture first."); return; }
         if (notesExpanded && !notesDragging && notesAnimator == null) return;
+        cancelCaptureForNavigation();
         recentCard.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         settleNotes(true);
     }
@@ -716,7 +887,8 @@ public class MainActivity extends Activity {
                 if (destroyed || touching || notesDragging || notesAnimator != null
                         || opening == notesExpanded || pages.getHeight() <= 0) return false;
                 if (cameraWorkPending()) { toast("Finish the camera capture first."); return false; }
-                if (!opening) hideSearchKeyboard();
+                if (opening) cancelCaptureForNavigation();
+                else hideSearchKeyboard();
                 notesDragging = true;
                 notesOpening = opening;
                 prepareNotesMotion();
@@ -741,6 +913,8 @@ public class MainActivity extends Activity {
     }
 
     private void prepareNotesMotion() {
+        motionControls.stop();
+        if (notesDirty) renderNoteList();
         capturePage.setVisibility(View.VISIBLE);
         notesLayer.setVisibility(View.VISIBLE);
         listPage.setVisibility(View.VISIBLE);
@@ -799,7 +973,16 @@ public class MainActivity extends Activity {
         closeNotesButton.setVisibility(notesExpanded ? View.VISIBLE : View.GONE);
         notesScroll.setDismissEnabled(notesExpanded);
         updateNotesBackHandler();
-        renderEntries();
+        if (showList && notesDirty) renderNoteList();
+        if (!showList) {
+            releaseSearch();
+            if (renderedTags > TAG_PAGE_SIZE) {
+                int extra = renderedTags - TAG_PAGE_SIZE;
+                tagScroll.scrollTo(0, 0);
+                tagFilters.removeViews(tagFilters.getChildCount() - extra, extra);
+                renderedTags = TAG_PAGE_SIZE;
+            }
+        }
         updateMotionControls();
     }
 
@@ -969,12 +1152,25 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean restoringEditor() {
+        if (restoredNote == null && restoredMarker == null) return false;
+        toast("Restoring your draft…");
+        return true;
+    }
+
     private boolean captureReady() {
-        if (permissionRequest) return false;
+        if (permissionRequest || restoringEditor()) return false;
         if (quickResolving) { toast("Opening the latest project…"); return false; }
         if (FloatingRecorderService.isShowing() && quickMode != QUICK_RECORD) { toast("Use the floating mic, or close it from its notification."); return false; }
         if (projectOperation || (projectLoading && project == null)) { toast("Opening project…"); return false; }
         if (projectUri == null || project == null || !store.isWorkingProject(projectUri)) { newProjectDialog(); return false; }
+        String knownId = store.knownProjectId(projectUri);
+        if (knownId != null && !knownId.equals(project.optString("id"))) {
+            if (!projectLoading) refreshProject();
+            toast("The project in this folder changed. Check the open project before recording.");
+            return false;
+        }
+        cancelPendingPickerAndCamera();
         return true;
     }
 
@@ -982,26 +1178,27 @@ public class MainActivity extends Activity {
         if (!captureReady()) return;
         RecordingService.Snapshot snapshot = RecordingService.snapshot();
         if (RecordingService.isRecording()) {
-            if (!projectUri.equals(snapshot.projectUri)) { toast("Return to the recording’s project first."); return; }
+            if (!snapshot.belongsTo(projectUri, project.optString("id"))) { toast("Return to the recording’s project first."); return; }
             if ("text".equals(kind)) {
                 if (inlineCamera != null) inlineCamera.stopVideo();
                 pendingMicAction = kind;
                 pendingMicProject = projectUri;
+                pendingMicSession = RecordingService.sessionToken(snapshot);
                 // Text takes over the hold: retain every audio frame until Save/Skip.
                 RecordingService.lock(this);
                 return;
             }
             if ("photo".equals(kind)) {
-                if (pendingPhotoCount >= 8) { toast("Let the pending photos finish before taking more."); return; }
-                pendingPhotoProject = snapshot.projectUri;
-                pendingPhotoEntry = snapshot.entryId;
-                pendingPhotoCount++;
+                if (pendingPhotos.size() >= 8) { toast("Let the pending photos finish before taking more."); return; }
+                pendingPhotos.addLast(new PhotoRequest(snapshot.projectUri, snapshot.entryId, MetadataCollector.enabled(this)));
                 takeNextPhoto(snapshot);
                 return;
             }
-            if (snapshot.state == RecordingService.State.STARTING || inlineCamera.isBusy() || pendingPhotoCount > 0) {
+            if (snapshot.state == RecordingService.State.STARTING || inlineCamera.isBusy() || !pendingPhotos.isEmpty()) {
                 pendingMicAction = kind;
                 pendingMicProject = projectUri;
+                pendingMicSession = RecordingService.sessionToken(snapshot);
+                pendingVideoMetadata = MetadataCollector.enabled(this);
                 return;
             }
             camera(kind, snapshot.entryId);
@@ -1030,8 +1227,7 @@ public class MainActivity extends Activity {
         if (!preferences.getBoolean("metadata_enabled", true)
                 || preferences.getBoolean("location_permission_asked", false)) return;
         preferences.edit().putBoolean("location_permission_asked", true).apply();
-        if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-                || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (MetadataCollector.hasLocationPermission(this)
                 || shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION)
                 || shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) return;
         permissions.add(Manifest.permission.ACCESS_FINE_LOCATION);
@@ -1041,9 +1237,9 @@ public class MainActivity extends Activity {
     private void startRecording() {
         stopPlayers();
         String entry = nextEntryId != null ? nextEntryId : UUID.randomUUID().toString();
-        nextEntryId = null;
+        clearAttachment();
         updateAttachmentNotice();
-        RecordingService.start(this, projectUri, entry);
+        RecordingService.start(this, projectUri, entry, project.optString("id"));
     }
 
     private void stopRecordingAndVideo() {
@@ -1057,76 +1253,79 @@ public class MainActivity extends Activity {
             pendingMicAction = null;
             pendingMicProject = null;
         }
-        if (pendingCameraHeld) {
-            pendingCameraHeld = false;
-            pendingCameraProject = null;
-            pendingCameraMode = null;
-            pendingCameraEntry = null;
-            resumeCameraPermission = false;
-        }
+        if (deferredCapture != null && deferredCapture.held) deferredCapture = null;
         if (inlineCamera != null) inlineCamera.stopVideo();
         RecordingService.stop(this);
     }
 
     private void clearPendingPhotos() {
-        pendingPhotoCount = 0;
-        pendingPhotoProject = null;
-        pendingPhotoEntry = null;
+        pendingPhotos.clear();
     }
 
     private boolean cameraWorkPending() {
-        return pendingPhotoCount > 0 || (inlineCamera != null && inlineCamera.isBusy());
+        return !pendingPhotos.isEmpty() || (inlineCamera != null && inlineCamera.isBusy());
     }
 
     private void takeNextPhoto(RecordingService.Snapshot capture) {
-        if (pendingPhotoCount == 0 || capture.state == RecordingService.State.STARTING
+        if (pendingPhotos.isEmpty() || capture.state == RecordingService.State.STARTING
                 || capture.state == RecordingService.State.SAVING || project == null
                 || !visible || permissionRequest || projectOperation || inlineCamera.isBusy()) return;
-        if (!pendingPhotoProject.equals(projectUri) || !pendingPhotoProject.equals(capture.projectUri)
-                || !pendingPhotoEntry.equals(capture.entryId)) {
+        PhotoRequest request = pendingPhotos.removeFirst();
+        if (!request.project.equals(projectUri) || !capture.belongsTo(projectUri, project.optString("id"))
+                || !request.entry.equals(capture.entryId)) {
             clearPendingPhotos();
             return;
         }
-        String entry = pendingPhotoEntry;
-        pendingPhotoCount--;
-        if (pendingPhotoCount == 0) { pendingPhotoProject = null; pendingPhotoEntry = null; }
-        camera("photo", entry);
+        camera("photo", request.entry, request.metadataAllowed);
     }
 
     /** Leaving the video region never stops or pauses narration. */
     private void stopGestureVideo() {
         if ("video".equals(pendingMicAction)) { pendingMicAction = null; pendingMicProject = null; }
-        if ("video".equals(pendingCameraMode)) {
-            pendingCameraHeld = false;
-            pendingCameraProject = null;
-            pendingCameraMode = null;
-            pendingCameraEntry = null;
-            resumeCameraPermission = false;
-        }
+        if (deferredCapture != null && "video".equals(deferredCapture.mode)) deferredCapture = null;
         if (inlineCamera != null) inlineCamera.stopVideo();
     }
 
+    private static void setTextIfChanged(TextView view, String text) {
+        if (!android.text.TextUtils.equals(view.getText(), text)) view.setText(text);
+    }
+
+    private void requestRecordingUpdate() {
+        if (!visible || destroyed) return;
+        main.removeCallbacks(ticker);
+        main.post(ticker);
+    }
+
+    private boolean hasOlderSaves() {
+        return project != null && staged != null && staged.needsConfirmation() && staged.matches(projectUri, project);
+    }
+
     private void updateRecording() {
-        if (recordButton == null) return;
+        if (destroyed || recordButton == null) return;
         if (!touching && renderEntriesAfterHold) renderEntries();
         updateMotionControls();
         RecordingService.Snapshot snapshot = RecordingService.snapshot();
         flushGestureMarkers(snapshot);
         ProjectPublisher.Snapshot publication = ProjectPublisher.snapshot();
-        if (publication.generation != observedPublicationGeneration) {
-            observedPublicationGeneration = publication.generation;
+        if (observedPublication == null || publication.generation != observedPublication.generation
+                || publication.pendingCount != observedPublication.pendingCount
+                || publication.finalizedCount != observedPublication.finalizedCount) {
+            observedPublication = publication;
             refreshPendingEntries();
         }
         boolean recording = snapshot.state == RecordingService.State.RECORDING;
+        long elapsed = snapshot.elapsedMs();
         boolean starting = snapshot.state == RecordingService.State.STARTING;
         boolean saving = snapshot.state == RecordingService.State.SAVING;
+        boolean errorHere = snapshot.error != null && (snapshot.projectUri == null
+                || snapshot.belongsTo(projectUri, project == null ? store.knownProjectId(projectUri) : project.optString("id")));
         boolean videoRecording = inlineCamera != null && inlineCamera.isRecording();
         markerButton.setEnabled(recording);
         markerButton.setAlpha(recording ? 1f : .45f);
-        markerButton.setText(recording && snapshot.markerCount > 0
+        setTextIfChanged(markerButton, recording && snapshot.markerCount > 0
                 ? "◇  Mark moment · " + snapshot.markerCount + " · " + duration(snapshot.lastMarkerOffsetMs)
                 : "◇  Mark moment");
-        String markerKey = captureKey(snapshot);
+        String markerKey = recording ? captureKey(snapshot) : "";
         if (!markerKey.equals(observedMarkerKey)) {
             observedMarkerKey = markerKey;
             observedMarkerCount = snapshot.markerCount;
@@ -1137,81 +1336,112 @@ public class MainActivity extends Activity {
         }
         if (snapshot.markerError != null && !snapshot.markerError.equals(observedMarkerError)) toast(snapshot.markerError);
         observedMarkerError = snapshot.markerError;
-        recordButton.recording = recording || starting || videoRecording;
-        recordButton.locked = (recording || starting) && snapshot.locked;
-        recordButton.invalidate();
+        recordButton.setCaptureState(recording || starting || videoRecording, (recording || starting) && snapshot.locked);
+        saveAction = SaveAction.NONE;
         if (recording) {
-            boolean writing = captureKey(snapshot).equals(textRecordingKey);
-            recordStatus.setText(writing ? "Recording while you write" : snapshot.locked
+            boolean writing = markerKey.equals(textRecordingKey);
+            setTextIfChanged(recordStatus, writing ? "Recording while you write" : snapshot.locked
                     ? shakeEnabled() ? "Recording · tap or shake to save" : "Recording · tap to save"
                     : "Recording · release to save");
-            recordTitle.setText(duration(snapshot.elapsedMs()));
-            recordHelp.setText(writing ? "Save or skip text to finish" : pendingPhotoCount > 0
+            setTextIfChanged(recordTitle, duration(elapsed));
+            setTextIfChanged(recordHelp, writing ? "Save or skip text to finish" : !pendingPhotos.isEmpty()
                     ? "Taking photos · keep holding" : touching && !gesture.isArmed()
                     && gesture.getDirection() == RecordingGesture.Direction.NONE ? "Return to center to arm gestures"
                     : "Slide ↗ to mark · return to center to repeat");
             recordButton.setContentDescription(snapshot.locked ? "Stop and save locked recording" : "Recording. Slide up to lock or release to save.");
         } else if (starting) {
-            recordStatus.setText("Starting…");
-            recordTitle.setText("00:00");
-            recordHelp.setText(snapshot.locked ? "Locked" : "Keep holding");
+            setTextIfChanged(recordStatus, "Starting…");
+            setTextIfChanged(recordTitle, "00:00");
+            setTextIfChanged(recordHelp, snapshot.locked ? "Locked" : "Keep holding");
+            recordButton.setContentDescription("Starting audio recording");
         } else if (saving) {
-            recordStatus.setText("Saving…");
-            recordTitle.setText("Finishing audio");
-            recordHelp.setText("");
+            setTextIfChanged(recordStatus, "Saving…");
+            setTextIfChanged(recordTitle, "Finishing audio");
+            setTextIfChanged(recordHelp, "");
+            recordButton.setContentDescription("Finishing audio");
         } else if (videoRecording) {
-            recordStatus.setText("Recording video");
-            recordTitle.setText("Video recording");
-            recordHelp.setText("Use Stop video in the camera preview to finish");
+            setTextIfChanged(recordStatus, "Recording video");
+            setTextIfChanged(recordTitle, "Video recording");
+            setTextIfChanged(recordHelp, "Use Stop video in the camera preview to finish");
             recordButton.setContentDescription("Video recording. Use Stop video in the camera preview to finish.");
         } else {
-            recordStatus.setText(snapshot.state == RecordingService.State.ERROR ? "Capture needs attention"
-                    : publication.error != null && !publication.error.isEmpty() ? "Save needs attention · tap to retry"
-                    : publication.finalizedCount > 0 ? "Saving project · " + publication.finalizedCount + " file(s) waiting"
-                    : publication.running ? "Checking project saves…" : project == null ? "Choose a project to begin" : "Ready");
-            recordTitle.setText("Hold to record");
-            recordHelp.setText(shakeEnabled() ? "Shake to start / stop · ↗ adds a marker"
+            String status;
+            if (errorHere && snapshot.state == RecordingService.State.ERROR) status = "Capture needs attention";
+            else if (publication.error != null && !publication.error.isEmpty()) {
+                status = "Save needs attention · tap to retry";
+                saveAction = SaveAction.RETRY;
+            } else if (publication.finalizedCount > 0) status = "Saving project · " + publication.finalizedCount + " file(s) waiting";
+            else if (publication.running) status = "Checking project saves…";
+            else if (hasOlderSaves()) {
+                status = "Review older saves · tap here";
+                saveAction = SaveAction.REVIEW;
+            } else if (project == null) status = shortProjectLabels ? "Choose a project" : "Choose a project to begin";
+            else status = "Ready";
+            setTextIfChanged(recordStatus, status);
+            setTextIfChanged(recordTitle, "Hold to record");
+            setTextIfChanged(recordHelp, shakeEnabled() ? "Shake to start / stop · ↗ adds a marker"
                     : "Slide ↗ to mark · return to center to repeat");
             recordButton.setContentDescription("Hold to record. Swipe diagonally upper right for an audio marker, up to lock, left for photo, right for video, down for text. Return to center to repeat. Double tap with accessibility to start hands-free.");
         }
+        recordStatus.setClickable(saveAction != SaveAction.NONE);
         if (!"text".equals(pendingMicAction)) takeNextPhoto(snapshot);
         if (pendingMicAction != null && project != null && !projectOperation && visible && recording
-                && ("text".equals(pendingMicAction) || (!inlineCamera.isBusy() && pendingPhotoCount == 0))) {
+                && ("text".equals(pendingMicAction) || (!inlineCamera.isBusy() && pendingPhotos.isEmpty()))) {
             String action = pendingMicAction;
             Uri target = pendingMicProject;
             pendingMicAction = null;
             pendingMicProject = null;
-            if (target != null && target.equals(projectUri) && target.equals(snapshot.projectUri)) {
+            if (target != null && target.equals(projectUri) && snapshot.belongsTo(target, project.optString("id"))
+                    && pendingMicSession != null && pendingMicSession.equals(RecordingService.sessionToken(snapshot))) {
                 if ("text".equals(action)) {
-                    textRecordingKey = captureKey(snapshot);
+                    textRecordingKey = markerKey;
                     textNote(snapshot.entryId);
                 }
-                else camera(action, snapshot.entryId);
+                else camera(action, snapshot.entryId, pendingVideoMetadata);
             }
         }
-        if (recording && !snapshot.locked) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (snapshot.error != null && !snapshot.error.equals(observedError)) {
-            observedError = snapshot.error;
-            message("Recording", snapshot.error);
+        int keepScreenOn = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+        boolean keepAwake = recording && !snapshot.locked;
+        if (((getWindow().getAttributes().flags & keepScreenOn) != 0) != keepAwake)
+            getWindow().setFlags(keepAwake ? keepScreenOn : 0, keepScreenOn);
+        if (recordingDialog != null && (!errorHere || snapshot != observedError)) recordingDialog.dismiss();
+        if (errorHere && snapshot != observedError && !isFinishing()) {
+            observedError = snapshot;
+            if (quickMode != QUICK_NONE) toast(snapshot.error);
+            else {
+                recordingDialog = new AlertDialog.Builder(this).setTitle("Recording")
+                        .setMessage(snapshot.error).setPositiveButton("OK", null).show();
+                recordingDialog.setOnDismissListener(dialog -> {
+                    if (recordingDialog == dialog) recordingDialog = null;
+                });
+            }
         }
-        if (snapshot.error == null) observedError = null;
+        if (!errorHere) observedError = null;
         if (snapshot.state != observedState) {
             if (recording) recordButton.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            boolean firstObservation = observedState == null;
             observedState = snapshot.state;
             if (!recording && !starting && !saving) {
                 textRecordingKey = null;
                 pendingMicAction = null;
                 pendingMicProject = null;
                 if (!touching) gesture.reset();
-                refreshProject();
-                refreshPendingEntries();
+                if (!firstObservation) {
+                    if (projectOperation || quickMode != QUICK_NONE) refreshPendingEntries();
+                    else refreshProject();
+                }
             }
+        }
+        main.removeCallbacks(ticker);
+        if (visible && (touching || starting || recording || saving)) {
+            boolean clockOnly = recording && !touching && pendingPhotos.isEmpty() && pendingMicAction == null
+                    && pendingGestureMarkers == 0;
+            main.postDelayed(ticker, clockOnly ? 1000 - elapsed % 1000 : CAPTURE_REFRESH_MS);
         }
     }
 
     private void updateAttachmentNotice() {
-        attachNotice.setText("Next audio note will join this entry. Tap here to cancel.");
+        attachNotice.setText(shortProjectLabels ? "Link audio · Cancel" : "Next audio note will join this entry. Tap here to cancel.");
         attachNotice.setVisibility(nextEntryId != null ? View.VISIBLE
                 : touching && attachNotice.getVisibility() != View.GONE ? View.INVISIBLE : View.GONE);
     }
@@ -1258,18 +1488,18 @@ public class MainActivity extends Activity {
     }
 
     private void camera(String mode, String entryId) {
+        camera(mode, entryId, MetadataCollector.enabled(this));
+    }
+
+    private void camera(String mode, String entryId, boolean metadataAllowed) {
         if (!captureReady()) return;
         if (inlineCamera.isBusy()) { toast("Finish the camera capture first."); return; }
         RecordingService.Snapshot snapshot = RecordingService.snapshot();
         if (RecordingService.isBusy() && snapshot.state != RecordingService.State.RECORDING) { toast("Wait for the current capture to finish."); return; }
         if (snapshot.state == RecordingService.State.RECORDING) {
-            if (!projectUri.equals(snapshot.projectUri)) { toast("Return to the recording’s project first."); return; }
+            if (!snapshot.belongsTo(projectUri, project.optString("id"))) { toast("Return to the recording’s project first."); return; }
             entryId = snapshot.entryId;
         }
-        pendingCameraMode = mode;
-        pendingCameraEntry = entryId;
-        pendingCameraProject = projectUri;
-        pendingCameraHeld = touching && (startedByTouch || stopOnRelease) && !snapshot.locked;
         List<String> permissions = new ArrayList<>();
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) permissions.add(Manifest.permission.CAMERA);
         if ("video".equals(mode) && !RecordingService.isRecording()
@@ -1280,17 +1510,15 @@ public class MainActivity extends Activity {
         }
         addFirstLocationPermission(permissions);
         if (!permissions.isEmpty()) {
+            deferredCapture = new DeferredCapture(projectUri, project.optString("id"), mode, entryId,
+                    touching && (startedByTouch || stopOnRelease) && !snapshot.locked, metadataAllowed);
             permissionRequest = true;
             requestPermissions(permissions.toArray(new String[0]), PERMISSION_CAMERA);
             return;
         }
         stopPlayers();
-        resumeCameraPermission = false;
-        pendingCameraProject = null;
-        pendingCameraHeld = false;
         showRecord();
-        if ("photo".equals(mode)) inlineCamera.takePhoto(projectUri, entryId);
-        else inlineCamera.startVideo(projectUri, entryId);
+        inlineCamera.begin(projectUri, entryId, "video".equals(mode), project.optString("id"), metadataAllowed);
     }
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
@@ -1326,14 +1554,16 @@ public class MainActivity extends Activity {
         if (requestCode == PERMISSION_MIC) toast(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED ? "Microphone ready. Hold the button to record." : "Microphone permission is needed to record audio.");
         else if (requestCode == PERMISSION_CAMERA) {
             if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                if (pendingCameraProject != null && pendingCameraMode != null) {
-                    resumeCameraPermission = true;
-                    continueEditors();
-                } else toast("Camera ready. Hold and swipe to capture.");
-            } else { pendingCameraProject = null; toast("Camera permission is needed to take photos or video."); }
+                if (deferredCapture != null) continueEditors();
+                else toast("Camera ready. Hold and swipe to capture.");
+            } else { deferredCapture = null; toast("Camera permission is needed to take photos or video."); }
         } else if (requestCode == PERMISSION_LOCATION) {
-            if (pendingTextProject != null) continueEditors();
-            else toast("Available location will be recorded with each new capture.");
+            if (deferredCapture != null) continueEditors();
+            else if (!MetadataCollector.hasLocationPermission(this))
+                toast("Location access is off. You can still capture notes without location.");
+            else if (!preferences.getBoolean("metadata_enabled", true))
+                toast("Location access allowed. Turn on Capture metadata to include it in new captures.");
+            else toast("New captures will include location when available.");
         }
     }
 
@@ -1342,16 +1572,19 @@ public class MainActivity extends Activity {
         long generation = ++refreshGeneration;
         Uri requested = store.currentProject();
         if (!java.util.Objects.equals(projectUri, requested)) {
+            resetProjectTargets();
             projectUri = requested;
             project = null;
-            nextEntryId = null;
-            updateAttachmentNotice();
+            verifiedView = null;
+            renderEntries();
         }
         if (requested == null || !store.isWorkingProject(requested)) {
             projectLoading = false;
             project = null;
+            verifiedView = null;
             refreshPendingEntries();
             renderEntries();
+            if (requested == null) continueEditors();
             if (requested != null && pendingImportSource == null && !requested.equals(attemptedUpgrade)) {
                 attemptedUpgrade = requested;
                 openProject(requested, store.defaultFolder());
@@ -1360,20 +1593,34 @@ public class MainActivity extends Activity {
         }
         refreshPendingEntries();
         projectLoading = true;
+        ProjectStore.VerifiedView displayed = verifiedView;
         io.execute(() -> {
             if (generation != refreshGeneration) return;
             try {
-                JSONObject loaded = store.readProject(requested);
+                long publication = ProjectStore.publicationGeneration();
+                ProjectStore.VerifiedView verified = store.refreshWorkingView(requested, displayed);
+                JSONObject loaded = verified.index;
                 main.post(() -> {
                     if (!destroyed && generation == refreshGeneration) {
                         if (!requested.equals(store.currentProject()) || !store.isWorkingProject(requested)) {
                             refreshProject();
                             return;
                         }
+                        if (project != null && loaded.optLong("revision") < project.optLong("revision")
+                                && publication != ProjectStore.publicationGeneration()) {
+                            refreshProject();
+                            return;
+                        }
                         projectLoading = false;
-                        if (project == null || loaded.optLong("revision") >= project.optLong("revision"))
+                        if (verified != verifiedView || !ZoneId.systemDefault().equals(notesZone)
+                                || !Locale.getDefault().equals(notesLocale)) {
                             updateProjectIndex(loaded);
-                        renderEntries();
+                            verifiedView = verified;
+                            renderEntries();
+                        } else {
+                            updateNoteDestination();
+                            requestRecordingUpdate();
+                        }
                         continueEditors();
                         continueQuickCapture();
                     }
@@ -1382,8 +1629,10 @@ public class MainActivity extends Activity {
                 main.post(() -> { if (!destroyed && generation == refreshGeneration) {
                     projectLoading = false;
                     cancelQuickCapture();
+                    deferredCapture = null;
                     // Keep the last verified local view usable while provider access is restored.
                     renderEntries();
+                    if (restoredNote != null || restoredMarker != null) continueEditors();
                     toast(errorMessage(error));
                 } });
             }
@@ -1393,24 +1642,34 @@ public class MainActivity extends Activity {
     private void refreshPendingEntries() {
         if (destroyed) return;
         Uri requested = projectUri;
+        JSONObject displayed = project;
+        String displayedId = displayed == null ? null : displayed.optString("id");
+        long displayedRevision = displayed == null ? 0 : displayed.optLong("revision");
         long generation = ++pendingRefreshGeneration;
         if (requested == null || !store.isWorkingProject(requested)) {
-            stagedEntries = new JSONArray();
-            stagedProject = null;
+            staged = null;
             return;
         }
         localIo.execute(() -> {
             if (generation != pendingRefreshGeneration) return;
             try {
-                JSONObject cached = store.readCachedProject(requested);
-                JSONArray pending = store.pendingEntries(requested);
+                JSONObject cached = store.readCachedUpdate(requested, displayedId, displayedRevision);
+                ProjectStore.PendingSnapshot pending = store.pendingSnapshot(requested);
                 main.post(() -> {
                     if (destroyed || generation != pendingRefreshGeneration || !requested.equals(projectUri)) return;
-                    if (cached != null && (project == null
-                            || cached.optLong("revision") > project.optLong("revision"))) updateProjectIndex(cached);
-                    stagedProject = requested;
-                    stagedEntries = pending;
-                    renderEntries();
+                    boolean updated = project == displayed && cached != null;
+                    if (updated) updateProjectIndex(cached);
+                    if (!pending.matches(requested, project)) {
+                        if (updated) renderEntries();
+                        if (project != null && project.optString("id").equals(store.knownProjectId(requested)))
+                            refreshPendingEntries();
+                        return;
+                    }
+                    boolean hadPending = staged != null && staged.entries().length() > 0;
+                    boolean hadOlderSaves = hasOlderSaves();
+                    staged = pending;
+                    if (hadOlderSaves != hasOlderSaves()) requestRecordingUpdate();
+                    if (updated || hadPending || pending.entries().length() > 0) renderEntries();
                 });
             } catch (Exception error) {
                 main.post(() -> { if (!destroyed && generation == pendingRefreshGeneration) toast(errorMessage(error)); });
@@ -1418,90 +1677,296 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void clearAttachment() {
+        nextEntryId = null;
+        nextEntryOrigin = null;
+    }
+
+    private void resetProjectTargets() {
+        clearAttachment();
+        if (touching && !startedByTouch && !stopOnRelease) cancelRecordTouch(recordButton);
+        if (entryViewer == null) return;
+        if (entryViewer.editingMarker()) restoredMarker = entryViewer.currentMarkerDraft();
+        entryViewer.dismiss();
+        entryViewer = null;
+    }
+
     private void updateProjectIndex(JSONObject loaded) {
+        verifiedView = null;
+        boolean replaced = project != null && (!project.optString("id").equals(loaded.optString("id"))
+                || loaded.optLong("revision") < project.optLong("revision"));
+        if (replaced) resetProjectTargets();
         project = loaded;
-        if (entryViewer != null) entryViewer.refreshTranscripts(projectUri, loaded);
-    }
-
-    private List<JSONObject> entries() {
-        return entries(true);
-    }
-
-    private List<JSONObject> entries(boolean includePending) {
-        JSONArray pending = includePending && projectUri != null && projectUri.equals(stagedProject)
-                ? stagedEntries : null;
-        return NoteEntries.snapshot(project, pending, newestFirst);
+        if (replaced || (staged != null && !staged.matches(projectUri, loaded))) {
+            staged = null;
+            refreshPendingEntries();
+        }
+        if (nextEntryId != null) {
+            JSONObject linked = findEntry(nextEntryId);
+            if (linked == null || (nextEntryOrigin != null && !nextEntryOrigin.matches(loaded, linked))) {
+                clearAttachment();
+                if (touching && !startedByTouch && !stopOnRelease) cancelRecordTouch(recordButton);
+            }
+        }
+        if (entryViewer != null) entryViewer.refreshAnnotations(projectUri, loaded);
     }
 
     private void renderEntries() {
         if (entryList == null) return;
+        updateNoteDestination();
+        requestRecordingUpdate();
         if (touching) { renderEntriesAfterHold = true; return; }
         renderEntriesAfterHold = false;
-        updateAttachmentNotice();
-        if (!java.util.Objects.equals(notesFilterProject, projectUri)) {
+        notesZone = ZoneId.systemDefault();
+        notesLocale = Locale.getDefault();
+        noteDay = DateTimeFormatter.ofPattern("EEE, MMM d", notesLocale).withZone(notesZone);
+        noteTime = DateTimeFormatter.ofPattern("HH:mm:ss", notesLocale).withZone(notesZone);
+        String currentId = project == null ? null : project.optString("id");
+        if (!java.util.Objects.equals(notesFilterProject, projectUri)
+                || (notesProjectId != null && currentId != null && !notesProjectId.equals(currentId))) {
             notesFilterProject = projectUri;
+            notesProjectId = null;
+            clearAttachment();
             selectedTag = ""; markersOnly = false; searchQuery = "";
             if (notesSearch.length() > 0) notesSearch.setText("");
+            entryList.setAdapter(null);
+            savedNotePosition = null;
+            notePositionPending = false;
         }
-        entryList.removeAllViews();
+        if (currentId != null) notesProjectId = currentId;
+        updateAttachmentNotice();
         finishProjectButton.setVisibility(project != null && store.isWorkingProject(projectUri) ? View.VISIBLE : View.GONE);
-        projectTitle.setText(project == null ? "Choose project  ⌄" : project.optString("name", "Project") + "  ⌄");
-        List<JSONObject> list = entries();
-        renderRecent(list);
-        renderTagFilters(list);
-        countLabel.setText("All notes  ·  " + list.size());
+        projectTitle.setText(project == null ? (shortProjectLabels ? "Projects ⌄" : "Choose project  ⌄")
+                : project.optString("name", "Project") + "  ⌄");
+        JSONArray pending = staged != null && staged.matches(projectUri, project) ? staged.entries() : null;
+        allNotes = NoteEntries.snapshot(project, pending, true);
+        releaseSearch();
+        renderRecent(allNotes.isEmpty() ? null : allNotes.get(0));
+        tagsDirty = true;
+        if (notesLayer.getVisibility() == View.VISIBLE) renderNoteList();
+        else discardNoteRows();
+    }
+
+    private void discardNoteRows() {
+        savedNotePosition = readingPosition();
+        notesDirty = true;
+        displayedFilter = null;
+        matchingNotes = Collections.emptyList();
+        if (entryList.getAdapter() != null) entryList.setAdapter(null);
+        tagsDirty = true;
+        noteTags = Collections.emptyList();
+        renderedTags = 0;
+        tagScroll.scrollTo(0, 0);
+        tagFilters.removeAllViews();
+        clearNoteFilters = null;
+    }
+
+    private void prepareSearch() {
+        if (searchText != null || allNotes.isEmpty() || destroyed || !visible) return;
+        NoteEntries.SearchText cache = new NoteEntries.SearchText();
+        searchText = cache;
+        List<JSONObject> snapshot = allNotes;
+        searchPreparation = localIo.submit(() -> cache.prepare(snapshot));
+    }
+
+    private void releaseSearch() {
+        if (searchPreparation != null) searchPreparation.cancel(true);
+        searchPreparation = null;
+        searchText = null;
+    }
+
+    private void filtersChanged() {
+        savedNotePosition = null;
+        notesDirty = true;
+        if (notesLayer.getVisibility() == View.VISIBLE) renderNoteList(true);
+    }
+
+    private void renderNoteList() {
+        renderNoteList(false);
+    }
+
+    private void renderNoteList(boolean filterChange) {
+        notesDirty = false;
+        if (tagsDirty) renderTagFilters(allNotes);
+        clearNoteFilters.setVisibility(!searchQuery.isEmpty() || !selectedTag.isEmpty() || markersOnly ? View.VISIBLE : View.GONE);
+        NotePosition position = filterChange ? null : readingPosition();
+        int total = allNotes.size();
         if (project == null) {
-            empty("No project open", "");
-            addAction(entryList, "Create a project", this::newProjectDialog);
-            addAction(entryList, "Import project ZIP", () -> chooseFolder(PICK_IMPORT));
-            return;
-        }
-        int total = list.size();
-        list.removeIf(entry -> !NoteEntries.matchesNote(entry, searchQuery, selectedTag, markersOnly));
-        boolean filtered = !searchQuery.trim().isEmpty() || !selectedTag.isEmpty() || markersOnly;
-        countLabel.setText(filtered ? "Notes  ·  " + list.size() + " of " + total : "All notes  ·  " + total);
-        if (list.isEmpty()) empty(filtered ? "No matching notes" : "No entries yet",
-                filtered ? "Try another word or clear the filters." : "");
-        String day = "";
-        for (JSONObject entry : list) {
-            long timestamp = NoteEntries.entryTime(entry);
-            String nextDay = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault()).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(timestamp));
-            if (!nextDay.equals(day)) {
-                TextView date = text(nextDay.toUpperCase(Locale.getDefault()), 10, muted);
-                date.setLetterSpacing(.09f);
-                date.setPadding(dp(3), dp(10), 0, dp(10));
-                entryList.addView(date);
-                day = nextDay;
+            displayedFilter = null;
+            matchingNotes = Collections.emptyList();
+            countLabel.setText("All notes  ·  " + total);
+        } else {
+            NoteEntries.Filter filter = new NoteEntries.Filter(searchQuery, selectedTag, markersOnly, newestFirst);
+            if (filter.searchesText() || notesSearch.hasFocus()) prepareSearch();
+            else releaseSearch();
+            NoteEntries.Filter earlier = displayedFilter;
+            List<JSONObject> previous = matchingNotes;
+            boolean narrower = filterChange && filter.narrows(earlier);
+            matchingNotes = filter.apply(narrower ? previous : allNotes, narrower, searchText);
+            displayedFilter = filter;
+            countLabel.setText(filter.active() ? "Notes  ·  " + matchingNotes.size() + " of " + total : "All notes  ·  " + total);
+            if (filterChange && earlier != null && previous.equals(matchingNotes)
+                    && (!matchingNotes.isEmpty() || earlier.active() == filter.active())) {
+                if (notePositionPending || entryList.canScrollVertically(-1)) {
+                    notePositionPending = true;
+                    entryList.setSelection(0);
+                }
+                return;
             }
-            LinearLayout card = column();
+        }
+        if (entryList.getAdapter() == null) entryList.setAdapter(noteRows);
+        else noteRows.notifyDataSetChanged();
+        savedNotePosition = position;
+        notePositionPending = true;
+        if (position != null && !matchingNotes.isEmpty()) {
+            int index = position.findIn(matchingNotes);
+            entryList.setSelectionFromTop(index, position.offset - dayHeadingHeight(index));
+        } else {
+            entryList.setSelection(0);
+        }
+    }
+
+    private record NotePosition(String id, int index, int offset) {
+        int findIn(List<JSONObject> notes) {
+            int fallback = Math.min(index, notes.size() - 1);
+            if (!id.isEmpty() && !id.equals(notes.get(fallback).optString("id"))) {
+                for (int i = 0; i < notes.size(); i++)
+                    if (id.equals(notes.get(i).optString("id"))) return i;
+            }
+            return fallback;
+        }
+    }
+
+    private NotePosition readingPosition() {
+        if (notePositionPending || entryList == null || !(entryList.getChildAt(0) instanceof NoteRow row)) return savedNotePosition;
+        if (!entryList.canScrollVertically(-1)) return null;
+        return new NotePosition(row.entry.optString("id"), entryList.getFirstVisiblePosition(),
+                row.getTop() + row.card.getTop() - entryList.getPaddingTop());
+    }
+
+    private String dayHeading(int index, Instant captured) {
+        if (index > 0) {
+            Instant previous = Instant.ofEpochMilli(NoteEntries.entryTime(matchingNotes.get(index - 1)));
+            if (captured.atZone(notesZone).toLocalDate().equals(previous.atZone(notesZone).toLocalDate())) return "";
+        }
+        return noteDay.format(captured).toUpperCase(notesLocale);
+    }
+
+    private TextView dayLabel() {
+        TextView date = text("", 10, muted);
+        date.setLetterSpacing(.09f);
+        date.setPadding(dp(3), dp(10), 0, dp(10));
+        return date;
+    }
+
+    private int dayHeadingHeight(int index) {
+        String label = dayHeading(index, Instant.ofEpochMilli(NoteEntries.entryTime(matchingNotes.get(index))));
+        if (label.isEmpty()) return 0;
+        TextView date = dayLabel();
+        date.setText(label);
+        int width = entryList.getWidth();
+        date.measure(width == 0 ? 0 : View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), 0);
+        return date.getMeasuredHeight();
+    }
+
+    private final class NoteRows extends BaseAdapter {
+        @Override public int getCount() { return Math.max(1, matchingNotes.size()); }
+        @Override public JSONObject getItem(int index) { return matchingNotes.isEmpty() ? null : matchingNotes.get(index); }
+        @Override public long getItemId(int index) { return index; }
+        @Override public int getViewTypeCount() { return 2; }
+        @Override public int getItemViewType(int index) { return matchingNotes.isEmpty() ? 1 : 0; }
+
+        @Override public View getView(int index, View recycled, ViewGroup parent) {
+            if (matchingNotes.isEmpty()) return emptyNotes();
+            NoteRow row = recycled instanceof NoteRow existing ? existing : new NoteRow();
+            row.bind(index);
+            return row;
+        }
+    }
+
+    private View emptyNotes() {
+        boolean filtered = displayedFilter != null && displayedFilter.active();
+        LinearLayout message = column();
+        TextView heading = text(project == null ? "No project open" :
+                filtered ? "No matching notes" : "No entries yet", 17, ink);
+        heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        heading.setPadding(dp(5), dp(17), dp(5), dp(10));
+        message.addView(heading);
+        if (filtered) {
+            TextView body = text("Try another word or clear the filters.", 13, muted);
+            body.setPadding(dp(5), 0, dp(5), dp(15));
+            body.setLineSpacing(dp(3), 1f);
+            message.addView(body);
+        }
+        if (project == null) {
+            addAction(message, "Create a project", this::newProjectDialog);
+            addAction(message, "Import project ZIP", () -> chooseFolder(PICK_IMPORT));
+        }
+        return message;
+    }
+
+    private final class NoteRow extends LinearLayout {
+        private final TextView date = dayLabel();
+        private final LinearLayout card = column();
+        private final TextView time = text("", 11, muted);
+        private final TextView title = text("", 16, ink);
+        private final TextView details = text("", 12, accent);
+        private JSONObject entry;
+        private int boundIndex;
+
+        NoteRow() {
+            super(MainActivity.this);
+            setOrientation(VERTICAL);
+            setPadding(0, 0, 0, dp(10));
+            addView(date);
             card.setPadding(dp(17), dp(15), dp(17), dp(15));
             card.setBackground(touchSurface(panel, 20, border));
-            JSONArray media = entry.optJSONArray("media");
-            int size = media == null ? 0 : media.length();
-            TextView time = text(clock(timestamp) + (entry.optBoolean("_pending") ? "  ·  Saving to project…"
-                    : size == 0 ? "  ·  Text" : "  ·  " + size + (size == 1 ? " file" : " linked files")), 11, muted);
             card.addView(time);
-            TextView title = text(NoteEntries.entryLabel(entry), 16, ink);
             title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             title.setMaxLines(2);
             title.setEllipsize(android.text.TextUtils.TruncateAt.END);
             title.setPadding(0, dp(8), 0, dp(6));
             card.addView(title);
+            details.setPadding(0, dp(3), 0, 0);
+            card.addView(details);
+            card.setFocusable(true);
+            card.setOnClickListener(v -> { if (current()) showEntry(entry); });
+            card.setOnLongClickListener(v -> {
+                if (current()) editEntry(entry.optString("id"));
+                return true;
+            });
+            addView(card);
+        }
+
+        private boolean current() {
+            return getParent() == entryList && boundIndex < matchingNotes.size() && matchingNotes.get(boundIndex) == entry;
+        }
+
+        void bind(int index) {
+            boundIndex = index;
+            JSONObject next = matchingNotes.get(index);
+            if (entry != next) {
+                card.cancelPendingInputEvents();
+                card.setPressed(false);
+                entry = next;
+            }
+            Instant captured = Instant.ofEpochMilli(NoteEntries.entryTime(entry));
+            date.setText(dayHeading(index, captured));
+            date.setVisibility(date.length() == 0 ? GONE : VISIBLE);
+            JSONArray media = entry.optJSONArray("media");
+            int size = media == null ? 0 : media.length();
+            String clock = noteTime.format(captured);
+            time.setText(clock + (entry.optBoolean("_pending") ? "  ·  Saving to project…"
+                    : size == 0 ? "  ·  Text" : "  ·  " + size + (size == 1 ? " file" : " linked files")));
+            String label = NoteEntries.entryLabel(entry);
+            title.setText(label);
             String tags = NoteEntries.tagText(entry);
             int markerCount = NoteEntries.markerCount(entry);
-            if (!tags.isEmpty() || markerCount > 0) {
-                TextView details = text(tags + (!tags.isEmpty() && markerCount > 0 ? "  ·  " : "")
-                        + (markerCount > 0 ? "◇ " + markerCount + (markerCount == 1 ? " marker" : " markers") : ""), 12, accent);
-                details.setPadding(0, dp(3), 0, 0);
-                card.addView(details);
-            }
-            card.setClickable(true);
-            card.setFocusable(true);
-            card.setContentDescription(NoteEntries.entryLabel(entry) + ", " + clock(timestamp) + ", " + size + " files"
+            details.setText(tags + (!tags.isEmpty() && markerCount > 0 ? "  ·  " : "")
+                    + (markerCount > 0 ? "◇ " + markerCount + (markerCount == 1 ? " marker" : " markers") : ""));
+            details.setVisibility(details.length() == 0 ? GONE : VISIBLE);
+            card.setContentDescription(label + ", " + clock + ", " + size + " files"
                     + (tags.isEmpty() ? "" : ", " + tags) + ", " + markerCount + " markers");
-            card.setOnClickListener(v -> showEntry(entry));
-            card.setOnLongClickListener(v -> { editEntry(entry.optString("id")); return true; });
-            addCard(entryList, card, 10);
         }
     }
 
@@ -1513,73 +1978,95 @@ public class MainActivity extends Activity {
     }
 
     private void renderTagFilters(List<JSONObject> all) {
-        if (tagFilters == null) return;
+        tagsDirty = false;
+        tagScroll.scrollTo(0, 0);
         tagFilters.removeAllViews();
-        markersFilter = smallButton(markersOnly ? "◆ Markers only" : "◇ Markers only");
+        Button markersFilter = smallButton(markersOnly ? "◆ Markers only" : "◇ Markers only");
         markersFilter.setId(R.id.markers_filter);
         markersFilter.setSelected(markersOnly);
         markersFilter.setContentDescription("Filter notes with audio markers");
         markersFilter.setBackground(shape(markersOnly ? accent : panel, 14, border));
         markersFilter.setTextColor(markersOnly ? buttonInk : ink);
-        markersFilter.setOnClickListener(v -> { markersOnly = !markersOnly; renderEntries(); notesScroll.scrollTo(0, 0); });
+        markersFilter.setOnClickListener(v -> { markersOnly = !markersOnly; tagsDirty = true; filtersChanged(); });
         tagFilters.addView(markersFilter);
-        if (!searchQuery.isEmpty() || !selectedTag.isEmpty() || markersOnly) {
-            Button clear = smallButton("Clear filters");
-            clear.setId(R.id.clear_note_filters);
-            clear.setOnClickListener(v -> {
-                selectedTag = ""; markersOnly = false; searchQuery = "";
-                notesSearch.setText(""); renderEntries(); notesScroll.scrollTo(0, 0);
-            });
-            tagFilters.addView(clear);
-        }
+        clearNoteFilters = smallButton("Clear filters");
+        clearNoteFilters.setId(R.id.clear_note_filters);
+        clearNoteFilters.setOnClickListener(v -> {
+            tagsDirty = !selectedTag.isEmpty() || markersOnly;
+            selectedTag = ""; markersOnly = false; searchQuery = "";
+            notesSearch.setText("");
+            filtersChanged();
+        });
+        tagFilters.addView(clearNoteFilters);
         java.util.TreeSet<String> tags = new java.util.TreeSet<>();
         for (JSONObject entry : all) {
             JSONArray values = entry.optJSONArray("tags");
             if (values != null) for (int i = 0; i < values.length(); i++) tags.add(values.optString(i));
         }
-        if (!selectedTag.isEmpty()) tags.add(selectedTag);
-        for (String tag : tags) {
-            if (tag.isEmpty()) continue;
+        tags.remove("");
+        noteTags = new ArrayList<>(tags.size() + 1);
+        if (!selectedTag.isEmpty()) {
+            noteTags.add(selectedTag);
+            tags.remove(selectedTag);
+        }
+        noteTags.addAll(tags);
+        renderedTags = 0;
+        appendTags();
+    }
+
+    private void appendTags() {
+        int limit = Math.min(renderedTags + TAG_PAGE_SIZE, noteTags.size());
+        while (renderedTags < limit) {
+            String tag = noteTags.get(renderedTags++);
             Button chip = smallButton("#" + tag);
             boolean selected = tag.equalsIgnoreCase(selectedTag);
             chip.setSelected(selected);
             chip.setContentDescription("Filter tag " + tag);
             chip.setBackground(shape(selected ? accent : panel, 14, border));
             chip.setTextColor(selected ? buttonInk : ink);
-            chip.setOnClickListener(v -> { selectedTag = selected ? "" : tag; renderEntries(); notesScroll.scrollTo(0, 0); });
+            chip.setOnClickListener(v -> { selectedTag = selected ? "" : tag; tagsDirty = true; filtersChanged(); });
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -1);
             params.setMargins(dp(6), 0, 0, 0);
             tagFilters.addView(chip, params);
         }
-
     }
 
-    private void renderRecent(List<JSONObject> list) {
+    private record RecentTarget(Uri project, String projectId, String entryId, String createdAt) {}
+
+    private void renderRecent(JSONObject entry) {
         if (recentCard == null) return;
-        JSONObject latest = null;
-        for (JSONObject entry : list) if (latest == null || NoteEntries.entryTime(entry) > NoteEntries.entryTime(latest)) latest = entry;
-        JSONObject entry = latest;
-        recentTitle.setText(entry == null ? "Your latest note" : NoteEntries.entryLabel(entry));
+        RecentTarget target = entry == null ? null : new RecentTarget(projectUri, notesProjectId,
+                entry.optString("id"), entry.optString("createdAt"));
+        if (!java.util.Objects.equals(recentTarget, target)) {
+            recentCard.cancelEntryPress();
+            recentTarget = target;
+        }
+        String label = entry == null ? "Your latest note" : NoteEntries.entryLabel(entry);
+        String preview = entry == null || entry.optBoolean("_pending") ? "" : NoteEntries.preview(entry);
+        recentTitle.setText(label);
         recentPreview.setText(entry == null ? "Hold to record · Swipe down to write" : clock(NoteEntries.entryTime(entry))
                 + (entry.optBoolean("_pending") ? " · Saving to project…"
-                : entry.optString("text").trim().isEmpty() ? " · Hold to edit" : " · " + entry.optString("text").trim()));
+                : preview.isEmpty() ? " · Hold to edit" : " · " + preview));
         recentCard.setContentDescription(entry == null ? "No saved notes. Swipe up for all notes."
-                : "Latest note: " + NoteEntries.entryLabel(entry) + ". Tap to open; hold to edit; swipe up for all notes.");
+                : "Latest note: " + label + ". Tap to open; hold to edit; swipe up for all notes.");
         recentCard.setOnClickListener(v -> { if (entry != null) showEntry(entry); });
         recentCard.setOnLongClickListener(v -> { if (entry != null) editEntry(entry.optString("id")); return true; });
     }
 
     private void showEntry(JSONObject entry) {
+        if (restoringEditor()) return;
+        cancelCaptureForNavigation();
         if (entry.optBoolean("_pending")) { toast("This capture is safe locally and is being saved to the project."); return; }
         if (project == null || projectOperation) return;
         hideSearchKeyboard();
         Uri viewedProject = projectUri;
         if (entryViewer != null) entryViewer.dismiss();
-        entryViewer = new EntryViewer(this, store, projectUri, entry, dark, (kind, entryId) -> {
+        entryViewer = new EntryViewer(this, store, projectUri, project.optString("id"), entry, dark, (kind, entryId) -> {
             if (destroyed || project == null || projectOperation || !viewedProject.equals(projectUri)) return;
             if (RecordingService.isBusy()) { toast("Finish the current recording first."); return; }
             if ("audio".equals(kind)) {
                 nextEntryId = entryId;
+                nextEntryOrigin = entryOrigin(entry);
                 updateAttachmentNotice();
                 showRecord();
                 recordButton.requestFocus();
@@ -1605,8 +2092,7 @@ public class MainActivity extends Activity {
         List<String> permissions = new ArrayList<>();
         addFirstLocationPermission(permissions);
         if (!permissions.isEmpty()) {
-            pendingTextProject = projectUri;
-            pendingTextEntry = targetEntry;
+            deferredCapture = new DeferredCapture(projectUri, project.optString("id"), "text", targetEntry, false, false);
             permissionRequest = true;
             requestPermissions(permissions.toArray(new String[0]), PERMISSION_LOCATION);
             return;
@@ -1615,46 +2101,89 @@ public class MainActivity extends Activity {
     }
 
     private JSONObject findEntry(String entryId) {
-        for (JSONObject entry : entries(false)) if (entryId.equals(entry.optString("id"))) return entry;
+        JSONArray entries = project == null ? null : project.optJSONArray("entries");
+        if (entries == null) return null;
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject entry = entries.optJSONObject(i);
+            if (entry != null && entryId.equals(entry.optString("id"))) return entry;
+        }
         return null;
     }
 
     /** Resume an intended editor only after both its project and permission result are ready. */
     private void continueEditors() {
-        if (!visible || destroyed || permissionRequest || projectOperation || project == null) return;
+        if (!resumed || destroyed || permissionRequest || projectOperation) return;
         if (restoredNote != null && (noteDialog == null || !noteDialog.isShowing())) {
+            if (projectLoading && restoredNote.getString("projectId") == null) return;
             Bundle draft = restoredNote;
             restoredNote = null;
-            if (projectUri.toString().equals(draft.getString("project"))) {
-                String id = draft.getString("entry");
-                noteEditor(id, findEntry(id));
-                EditText body = noteDialog.findViewById(R.id.note_text_input);
-                body.setText(draft.getString("text", ""));
-                EditText title = noteDialog.findViewById(R.id.note_title_input);
-                if (title != null) title.setText(draft.getString("title", ""));
-                EditText tags = noteDialog.findViewById(R.id.note_tags_input);
-                if (tags != null) tags.setText(draft.getString("tags", ""));
-                return;
-            }
-        }
-        if (pendingTextProject != null) {
-            Uri intendedProject = pendingTextProject;
-            String entry = pendingTextEntry;
-            pendingTextProject = null;
-            pendingTextEntry = null;
-            if (intendedProject.equals(projectUri)) { textNote(entry); return; }
-        }
-        if (resumeCameraPermission && pendingCameraProject != null) {
-            Uri intendedProject = pendingCameraProject;
-            resumeCameraPermission = false;
-            pendingCameraProject = null;
-            if (intendedProject.equals(projectUri)) camera(pendingCameraMode, pendingCameraEntry);
+            Uri destination = Uri.parse(draft.getString("project"));
+            String projectId = draft.getString("projectId");
+            if (projectId != null && projectId.trim().isEmpty()) projectId = null;
+            String entryId = projectId == null && !draft.getBoolean("newCopy")
+                    ? UUID.randomUUID().toString() : draft.getString("entry");
+            NoteTarget target = new NoteTarget(destination, projectId,
+                    draft.getString("projectName", "the original project"), entryId,
+                    draft.getBoolean("editing", !draft.getString("title", "").isEmpty()),
+                    projectId != null && draft.getBoolean("hasMedia"), projectId == null ? null : readEntryOrigin(draft));
+            noteEditor(target, null, draft);
             return;
         }
+        if (projectLoading) return;
+        if (restoredMarker != null) {
+            restoreMarkerEditor();
+            return;
+        }
+        if (deferredCapture != null) {
+            DeferredCapture capture = deferredCapture;
+            deferredCapture = null;
+            if (project == null || !capture.destination.equals(projectUri)
+                    || !project.optString("id").equals(capture.projectId)) {
+                toast("The project changed. Start the capture again.");
+            } else if ("text".equals(capture.mode)) textNote(capture.entryId);
+            else if (RecordingService.isRecording()
+                    && !java.util.Objects.equals(capture.entryId, RecordingService.snapshot().entryId))
+                toast("The recording changed. Start the camera capture again.");
+            else camera(capture.mode, capture.entryId, capture.metadataAllowed);
+            return;
+        }
+        if (project == null) return;
         RecordingService.Snapshot snapshot = RecordingService.snapshot();
         if (snapshot.state == RecordingService.State.RECORDING && captureKey(snapshot).equals(textRecordingKey)
                 && projectUri.equals(snapshot.projectUri)
                 && !captureKey(snapshot).equals(finishingTextToken) && noteDialog == null) textNote(snapshot.entryId);
+    }
+
+    private void restoreMarkerEditor() {
+        MarkerDraft draft = restoredMarker;
+        JSONObject entry = findEntry(draft.target.entryId());
+        JSONObject audio = draft.originalAudio(projectUri, project, entry);
+        if (audio != null) {
+            if (unavailableMarker != null) unavailableMarker.dismiss();
+            restoredMarker = null;
+            showEntry(entry);
+            if (draft.submissionApplied(audio)) return;
+            if (entryViewer != null && entryViewer.restoreMarker(draft, audio)) return;
+            restoredMarker = draft;
+        }
+        if (unavailableMarker != null && unavailableMarker.isShowing()) return;
+        LinearLayout content = dialogColumn();
+        content.addView(text("The original recording is unavailable. Copy the label below or restore the original project and tap Retry.", 15, ink));
+        TextView label = text(draft.label, 17, ink);
+        label.setId(EntryViewer.MARKER_LABEL_INPUT_ID);
+        label.setTextIsSelectable(true);
+        label.setPadding(0, dp(14), 0, dp(14));
+        content.addView(label);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Unfinished audio marker")
+                .setView(scroll(content)).setCancelable(false)
+                .setNegativeButton("Discard label", (ignored, which) -> restoredMarker = null)
+                .setPositiveButton("Retry", null).create();
+        unavailableMarker = dialog;
+        dialog.setOnDismissListener(ignored -> { if (unavailableMarker == dialog) unavailableMarker = null; });
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (!projectLoading) refreshProject();
+        });
     }
 
     private void finishTextRecording(Uri destination, String entryId, String recordingKey) {
@@ -1676,8 +2205,9 @@ public class MainActivity extends Activity {
     }
 
     private void editEntry(String entryId) {
+        cancelCaptureForNavigation();
         if (!captureReady()) return;
-        for (JSONObject entry : entries()) if (entryId.equals(entry.optString("id"))) {
+        for (JSONObject entry : allNotes) if (entryId.equals(entry.optString("id"))) {
             if (entry.optBoolean("_pending")) { toast("This capture is being saved. You can edit it when saving finishes."); return; }
             noteEditor(entryId, entry);
             return;
@@ -1685,26 +2215,95 @@ public class MainActivity extends Activity {
         toast("This note is no longer available.");
     }
 
+    private ProjectStore.EntryOrigin entryOrigin(JSONObject entry) {
+        return new ProjectStore.EntryOrigin(project.optLong("revision"), entry.optString("createdAt"));
+    }
+
+    private static ProjectStore.NoteVersion readNoteVersion(Bundle state) {
+        return state == null ? null : new ProjectStore.NoteVersion(
+                state.getString("title"), state.getString("textDigest"), state.getString("tags"));
+    }
+
+    private static void saveNoteVersion(Bundle state, String key, ProjectStore.NoteVersion version) {
+        if (version == null) return;
+        Bundle fields = new Bundle();
+        fields.putString("title", version.title());
+        fields.putString("textDigest", version.textDigest());
+        fields.putString("tags", version.tags());
+        state.putBundle(key, fields);
+    }
+
+    private static ProjectStore.EntryOrigin readEntryOrigin(Bundle state) {
+        String createdAt = state.getString("entryCreatedAt");
+        return createdAt == null ? null : new ProjectStore.EntryOrigin(state.getLong("entryRevision"), createdAt,
+                readNoteVersion(state.getBundle("original")), readNoteVersion(state.getBundle("submitted")));
+    }
+
+    private static void saveEntryOrigin(Bundle state, ProjectStore.EntryOrigin origin) {
+        if (origin == null) return;
+        state.putString("entryCreatedAt", origin.createdAt());
+        state.putLong("entryRevision", origin.revision());
+        saveNoteVersion(state, "original", origin.original());
+        saveNoteVersion(state, "submitted", origin.submitted());
+    }
+
     private void noteEditor(String entryId, JSONObject existing) {
+        ProjectStore.EntryOrigin origin = null;
+        if (existing != null) {
+            try {
+                origin = new ProjectStore.EntryOrigin(project.optLong("revision"), existing.optString("createdAt"),
+                        ProjectStore.NoteVersion.read(existing), null);
+            } catch (IOException error) { toast(errorMessage(error)); return; }
+        }
+        noteEditor(new NoteTarget(projectUri, project.optString("id"), project.optString("name"), entryId,
+                existing != null, hasOriginals(existing), origin), existing, null);
+    }
+
+    private static boolean hasOriginals(JSONObject entry) {
+        JSONArray media = entry == null ? null : entry.optJSONArray("media");
+        return media != null && media.length() > 0;
+    }
+
+    private void updateNoteDestination() {
+        if (activeNote == null || activeNote.projectId == null || noteDialog == null || !noteDialog.isShowing()) return;
+        boolean otherProject = !activeNote.destination.equals(projectUri) || project == null
+                || !java.util.Objects.equals(activeNote.projectId, project.optString("id"));
+        noteDestination.setVisibility(otherProject ? View.VISIBLE : View.GONE);
+        Button save = noteDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        setTextIfChanged(save, otherProject ? "Save to original" : "Save");
+        save.setContentDescription(otherProject ? "Save to " + activeNote.name + " in " + folderLabel(activeNote.destination) : null);
+    }
+
+    private void noteEditor(NoteTarget target, JSONObject existing, Bundle draft) {
+        cancelProjectList();
         stopPlayers();
         if (noteDialog != null) noteDialog.dismiss();
-        activeNoteEntryId = entryId;
-        Uri destination = projectUri;
+        activeNote = target;
+        Uri destination = target.destination;
+        String entryId = target.entryId;
         LinearLayout content = dialogColumn();
+        DraftCopy copy = target.projectId == null ? new DraftCopy(this, store, destination, ink) : null;
+        if (copy != null) content.addView(copy.choice);
+        else {
+            noteDestination = text("This draft belongs to " + target.name + ". Saving updates only that project.\n"
+                    + folderLabel(destination), 14, ink);
+            noteDestination.setVisibility(View.GONE);
+            content.addView(noteDestination);
+        }
         EditText title = null;
-        if (existing != null) {
-            title = new EditText(this);
+        if (target.editing) {
+            title = NoteFields.create(this);
             title.setId(R.id.note_title_input);
             title.setHint("Name");
             title.setSingleLine(true);
             title.setTextColor(ink);
             title.setHintTextColor(muted);
-            title.setText(existing.optString("title"));
+            if (existing != null) title.setText(existing.optString("title"));
             content.addView(title);
         }
-        EditText body = new EditText(this);
+        EditText body = NoteFields.create(this);
         body.setId(R.id.note_text_input);
-        body.setHint(existing == null ? "Write a note…" : "Add or edit text…");
+        body.setHint(target.editing ? "Add or edit text…" : "Write a note…");
         body.setTextColor(ink);
         body.setHintTextColor(muted);
         body.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
@@ -1713,7 +2312,7 @@ public class MainActivity extends Activity {
         body.setMaxLines(10);
         body.setText(existing == null ? "" : existing.optString("text"));
         content.addView(body, new LinearLayout.LayoutParams(-1, -2));
-        EditText tagsInput = new EditText(this);
+        EditText tagsInput = NoteFields.create(this);
         tagsInput.setId(R.id.note_tags_input);
         tagsInput.setHint("Tags, separated by commas");
         tagsInput.setSingleLine(true);
@@ -1730,123 +2329,199 @@ public class MainActivity extends Activity {
         boolean textCapture = capture.state == RecordingService.State.RECORDING && captureKey(capture).equals(textRecordingKey)
                 && destination.equals(capture.projectUri) && entryId.equals(capture.entryId);
         String recordingKey = textCapture ? captureKey(capture) : null;
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(existing == null ? "Text note" : "Edit note")
+        String heading = copy != null ? "Recover older draft" : target.editing ? "Edit note" : "Text note";
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(heading)
                 .setView(scroll(content)).setPositiveButton("Save", null)
                 .setNegativeButton(textCapture ? "Skip" : "Cancel", (ignored, which) -> finishTextRecording(destination, entryId, recordingKey)).create();
         noteDialog = dialog;
         dialog.setOnCancelListener(ignored -> finishTextRecording(destination, entryId, recordingKey));
-        dialog.setOnDismissListener(ignored -> { if (noteDialog == dialog) noteDialog = null; });
+        dialog.setOnDismissListener(ignored -> {
+            if (noteDialog == dialog) {
+                noteDialog = null;
+                activeNote = null;
+                noteDestination = null;
+            }
+        });
         dialog.setOnShowListener(ignored -> {
             Button save = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
             save.setId(R.id.note_save);
+            if (copy != null) copy.bind(save);
+            updateNoteDestination();
             save.setOnClickListener(view -> {
-                if (projectOperation || project == null || !destination.equals(projectUri)) { toast("Wait for the project to finish opening."); return; }
+                if (destroyed || noteDialog != dialog || activeNote == null) return;
+                if (projectOperation) { toast("Wait for the project to finish opening."); return; }
+                if (copy != null && !copy.confirmed()) return;
+                String expectedId = copy == null ? target.projectId : copy.projectId;
                 String value = body.getText().toString();
                 String name = titleInput == null ? null : titleInput.getText().toString().trim();
-                if (value.length() > 100000) { body.setError("Use 100,000 characters or fewer."); return; }
-                if (name != null && name.length() > 200) { titleInput.setError("Use 200 characters or fewer."); return; }
+                if (value.length() > EntryAnnotations.TEXT_LENGTH) { body.setError("Use 100,000 characters or fewer."); return; }
+                if (name != null && name.length() > EntryAnnotations.TITLE_LENGTH) { titleInput.setError("Use 200 characters or fewer."); return; }
                 JSONArray tags;
                 try { tags = ProjectStore.normalizeTags(tagsInput.getText().toString()); }
                 catch (Exception error) { tagsInput.setError(errorMessage(error)); return; }
-                JSONArray media = existing == null ? null : existing.optJSONArray("media");
-                if (value.trim().isEmpty() && (media == null || media.length() == 0)) { body.setError("Write some text before saving."); return; }
-                JSONObject metadata = MetadataCollector.snapshot(this);
+                if (value.trim().isEmpty() && !target.hasMedia) { body.setError("Write some text before saving."); return; }
+                ProjectStore.EntryOrigin origin = activeNote.origin;
+                if (origin != null && origin.original() != null) {
+                    try {
+                        ProjectStore.EntryOrigin attempt = new ProjectStore.EntryOrigin(origin.revision(), origin.createdAt(),
+                                origin.original(), ProjectStore.NoteVersion.of(name, value, tags));
+                        activeNote = new NoteTarget(destination, target.projectId, target.name, entryId,
+                                target.editing, target.hasMedia, attempt);
+                    } catch (IOException error) { body.setError(errorMessage(error)); return; }
+                }
+                JSONObject metadata = origin != null && origin.original() != null && origin.original().textDigest() != null
+                        ? null : MetadataCollector.snapshot(this);
                 // Capture ends on submission, without recording the subsequent save.
                 finishTextRecording(destination, entryId, recordingKey);
                 projectOperation = true;
                 ++refreshGeneration;
                 body.setEnabled(false);
+                if (copy != null) copy.choice.setEnabled(false);
                 tagsInput.setEnabled(false);
                 if (titleInput != null) titleInput.setEnabled(false);
                 save.setEnabled(false);
                 dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
                 dialog.setCancelable(false);
-                io.execute(() -> {
+                ProjectStore.EDITS.execute(() -> {
                     try {
-                        if (existing == null) store.saveText(destination, entryId, value, metadata, tags);
-                        else store.updateEntry(destination, entryId, name, value, metadata, tags);
+                        store.editEntry(destination, entryId, name, value, metadata, tags, copy != null || !target.editing,
+                                expectedId, origin);
                         main.post(() -> {
+                            if (destroyed || !visible) CaptureUpdates.entrySaved(this, destination, entryId);
                             if (destroyed) return;
                             projectOperation = false;
                             dialog.dismiss();
-                            if (destination.equals(projectUri)) refreshProject();
+                            if (projectLoading || destination.equals(projectUri)) refreshProject();
+                            if (!destination.equals(projectUri)) toast("Saved to " + target.name + ".");
                         });
                     } catch (Exception error) {
                         main.post(() -> {
                             if (destroyed) return;
                             projectOperation = false;
                             body.setEnabled(true);
+                            if (copy != null) copy.choice.setEnabled(true);
                             tagsInput.setEnabled(true);
                             if (titleInput != null) titleInput.setEnabled(true);
                             save.setEnabled(true);
                             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
                             dialog.setCancelable(true);
-                            body.setError("Not saved. " + errorMessage(error));
+                            body.setError("Save not confirmed. " + errorMessage(error));
+                            if (projectLoading) refreshProject();
                         });
                     }
                 });
             });
         });
         dialog.show();
+        NoteFields.restore(draft, "title", title);
+        NoteFields.restore(draft, "text", body);
+        NoteFields.restore(draft, "tags", tagsInput);
+        if (title != null) NoteFields.limit(title, EntryAnnotations.TITLE_LENGTH);
+        NoteFields.limit(body, EntryAnnotations.TEXT_LENGTH);
+        NoteFields.limit(tagsInput, EntryAnnotations.TEXT_LENGTH);
     }
 
+    private record ProjectChoices(List<Uri> uris, String[] labels) {}
+
     private void projects() {
+        if (projectListLoad != null || preparedProjects != null || quickMode != QUICK_NONE) return;
         if (cameraWorkPending()) { toast("Finish the camera capture first."); return; }
         if (projectOperation || projectLoading) { toast("Opening project…"); return; }
         if (RecordingService.isBusy()) { toast("Finish recording before switching projects."); return; }
-        io.execute(() -> {
-            List<Uri> uris = store.projects();
-            List<String> names = new ArrayList<>();
-            for (Uri uri : uris) {
-                try {
-                    JSONObject index = store.readCachedProject(uri);
-                    if (index == null) index = store.readProject(uri);
-                    String name = index.optString("name", "Project");
-                    if (store.isWorkingProject(uri)) names.add(name);
-                    else names.add(name + (store.isArchive(uri) ? "  ·  ZIP  ·  " : "  ·  Folder  ·  ") + folderLabel(uri));
-                } catch (Exception error) { names.add("Unavailable · " + folderLabel(uri)); }
+        int generation = ++projectListGeneration;
+        projectListLoad = io.submit(() -> {
+            try {
+                ProjectChoices choices = loadProjectChoices();
+                main.post(() -> {
+                    if (destroyed || generation != projectListGeneration) return;
+                    projectListLoad = null;
+                    preparedProjects = choices;
+                    showPreparedProjects();
+                });
+            } catch (RuntimeException failure) {
+                main.post(() -> {
+                    if (destroyed || generation != projectListGeneration) return;
+                    projectListLoad = null;
+                    toast("Could not load saved projects. Try opening the list again.");
+                });
             }
-            names.add("＋  Create a project");
-            names.add("Import project ZIP");
-            names.add("Import an old project folder");
-            main.post(() -> {
-                if (destroyed) return;
-                if (RecordingService.isBusy()) { toast("Finish recording before switching projects."); return; }
-                new AlertDialog.Builder(this).setTitle("Projects").setItems(names.toArray(new String[0]), (dialog, which) -> {
-                    if (cameraWorkPending()) { toast("Finish the camera capture first."); return; }
-                    if (RecordingService.isBusy() || projectOperation || projectLoading) { toast("Finish the current operation first."); return; }
-                    if (which == uris.size()) newProjectDialog();
-                    else if (which == uris.size() + 1) chooseFolder(PICK_IMPORT);
-                    else if (which == uris.size() + 2) chooseFolder(PICK_LEGACY);
-                    else openProject(uris.get(which), store.defaultFolder());
-                }).setNegativeButton("Close", null).show();
-            });
         });
     }
 
-    private void newProjectDialog() {
+    private ProjectChoices loadProjectChoices() {
+        List<Uri> uris = store.projects();
+        List<String> names = new ArrayList<>();
+        Map<String, Integer> counts = new HashMap<>();
+        for (Uri uri : uris) {
+            if (Thread.currentThread().isInterrupted()) return null;
+            try {
+                String name = store.projectListName(uri);
+                if (store.isWorkingProject(uri)) {
+                    names.add(name);
+                    counts.merge(name, 1, Integer::sum);
+                }
+                else names.add(name + (store.isArchive(uri) ? "  ·  ZIP  ·  " : "  ·  Folder  ·  ") + folderLabel(uri));
+            } catch (Exception error) { names.add("Unavailable · " + folderLabel(uri)); }
+        }
+        for (int i = 0; i < uris.size(); i++) {
+            String name = names.get(i);
+            if (counts.getOrDefault(name, 0) > 1) names.set(i, name + "\n" + folderLabel(uris.get(i)));
+        }
+        names.add("＋  Create a project");
+        names.add("Import project ZIP");
+        names.add("Import an old project folder");
+        return new ProjectChoices(uris, names.toArray(new String[0]));
+    }
+
+    private void showPreparedProjects() {
+        if (preparedProjects == null || !hasWindowFocus()) return;
+        ProjectChoices choices = preparedProjects;
+        preparedProjects = null;
+        if (!resumed || touching || quickMode != QUICK_NONE) return;
+        if (RecordingService.isBusy()) { toast("Finish recording before switching projects."); return; }
+        List<Uri> uris = choices.uris;
+        showPrompt(new AlertDialog.Builder(this).setTitle("Projects").setItems(choices.labels, (dialog, which) -> {
+            if (cameraWorkPending()) { toast("Finish the camera capture first."); return; }
+            if (RecordingService.isBusy() || projectOperation || projectLoading) { toast("Finish the current operation first."); return; }
+            if (which == uris.size()) newProjectDialog();
+            else if (which == uris.size() + 1) chooseFolder(PICK_IMPORT);
+            else if (which == uris.size() + 2) chooseFolder(PICK_LEGACY);
+            else openProject(uris.get(which), store.defaultFolder());
+        }).setNegativeButton("Close", null));
+    }
+
+    private void newProjectDialog() { newProjectDialog(null); }
+
+    private void newProjectDialog(Parcelable draft) {
+        if (quickMode != QUICK_NONE || (projectNameDialog != null && projectNameDialog.isShowing())) return;
         if (cameraWorkPending()) { toast("Finish the camera capture first."); return; }
         if (projectOperation || projectLoading) { toast("Opening project…"); return; }
         if (RecordingService.isBusy()) { toast("Finish recording before creating a project."); return; }
+        cancelProjectList();
         LinearLayout content = dialogColumn();
-        EditText name = new EditText(this);
+        EditText name = NoteFields.create(this);
         name.setId(R.id.project_name_input);
         name.setHint("Project name");
         name.setSingleLine(true);
         name.setTextColor(ink);
         name.setHintTextColor(muted);
-        name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(80)});
+        if (draft != null) name.onRestoreInstanceState(draft);
+        NoteFields.limit(name, 80);
         content.addView(name);
         Uri defaultFolder = store.defaultFolder();
         TextView destination = text(defaultFolder == null ? "Choose a storage folder next." : "Default location: " + folderLabel(defaultFolder), 12, muted);
         destination.setPadding(0, dp(16), 0, dp(8));
         content.addView(destination);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Create a project").setView(content).setPositiveButton(defaultFolder == null ? "Choose folder" : "Create", null).setNeutralButton("Different folder", null).setNegativeButton("Cancel", null).create();
+        projectNameDialog = dialog;
+        dialog.setOnDismissListener(closed -> {
+            if (projectNameDialog == closed) projectNameDialog = null;
+        });
         dialog.setOnShowListener(d -> {
             View.OnClickListener create = v -> {
+                if (pendingName != null) return;
                 String value = name.getText().toString().trim();
                 if (value.isEmpty()) { name.setError("Enter a project name"); return; }
-                dialog.dismiss();
                 if (v == dialog.getButton(AlertDialog.BUTTON_NEUTRAL) || defaultFolder == null) {
                     pendingName = value;
                     if (!chooseFolder(PICK_CREATE)) pendingName = null;
@@ -1863,6 +2538,7 @@ public class MainActivity extends Activity {
             toast("Finish the current operation before creating a project.");
             return;
         }
+        if (projectNameDialog != null) projectNameDialog.dismiss();
         projectOperation = true;
         ++refreshGeneration;
         toast("Creating project folder…");
@@ -1879,12 +2555,12 @@ public class MainActivity extends Activity {
     private void finishProjectDialog() {
         if (touching || !readyToFinishProject()) return;
         Uri destination = projectUri;
-        new AlertDialog.Builder(this).setTitle("Finish project?")
+        String projectId = project.optString("id");
+        showPrompt(new AlertDialog.Builder(this).setTitle("Finish project?")
                 .setMessage("Close “" + project.optString("name", "this project")
                         + "” and keep its files in the current folder. You can reopen it from Projects to keep working.")
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Finish and close", (dialog, which) -> finishProject(destination))
-                .show();
+                .setPositiveButton("Finish and close", (dialog, which) -> finishProject(destination, projectId)));
     }
 
     private boolean readyToFinishProject() {
@@ -1904,8 +2580,12 @@ public class MainActivity extends Activity {
         return true;
     }
 
-    private void finishProject(Uri destination) {
+    private void finishProject(Uri destination, String projectId) {
         if (!destination.equals(projectUri) || !readyToFinishProject()) return;
+        if (!projectId.equals(project.optString("id"))) {
+            message("Could not finish project", "This folder contains a different project. Check the open project and try again.");
+            return;
+        }
         projectOperation = true;
         ++refreshGeneration;
         stopPlayers();
@@ -1913,9 +2593,8 @@ public class MainActivity extends Activity {
         toast("Finishing project…");
         io.execute(() -> {
             try {
-                Uri folder = store.finishWorkingProject(destination);
-                sendBroadcast(new Intent(ProjectPublisher.ACTION_MEDIA_SAVED).setPackage(getPackageName()),
-                        "com.fieldnote.app.INTERNAL");
+                Uri folder = store.finishWorkingProject(destination, projectId);
+                CaptureUpdates.broadcast(this, new Intent(ProjectPublisher.ACTION_MEDIA_SAVED));
                 main.post(() -> {
                     if (destroyed) return;
                     projectOperation = false;
@@ -1974,7 +2653,10 @@ public class MainActivity extends Activity {
             pendingImportSource = null;
         }
         String name = request == PICK_CREATE ? pendingName : null;
-        if (request == PICK_CREATE) pendingName = null;
+        if (request == PICK_CREATE) {
+            pendingName = null;
+            if (name == null || name.trim().isEmpty()) return;
+        }
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (request != PICK_CREATE && request != PICK_DEFAULT && request != PICK_IMPORT
                 && request != PICK_LEGACY && request != PICK_IMPORT_DESTINATION) return;
@@ -1986,10 +2668,8 @@ public class MainActivity extends Activity {
             getContentResolver().takePersistableUriPermission(uri, required);
         } catch (Exception error) { message("Storage access", errorMessage(error)); return; }
         if (request == PICK_DEFAULT) { store.setDefaultFolder(uri); toast("Default save location updated."); }
-        else if (request == PICK_CREATE) {
-            if (name != null && !name.trim().isEmpty()) createProject(uri, name);
-            else { store.setDefaultFolder(uri); newProjectDialog(); }
-        } else if (request == PICK_IMPORT_DESTINATION) {
+        else if (request == PICK_CREATE) createProject(uri, name);
+        else if (request == PICK_IMPORT_DESTINATION) {
             if (importSource != null) openProject(importSource, uri);
         } else openProject(uri, store.defaultFolder());
     }
@@ -2032,12 +2712,14 @@ public class MainActivity extends Activity {
         if (destroyed) return;
         projectLoading = false;
         projectOperation = false;
+        if (!selected.equals(projectUri)) resetProjectTargets();
         projectUri = selected;
         updateProjectIndex(loaded);
-        nextEntryId = null;
-        updateAttachmentNotice();
-        refreshPendingEntries();
+        clearAttachment();
         showRecord();
+        renderEntries();
+        refreshPendingEntries();
+        if (restoredNote != null || restoredMarker != null) continueEditors();
         if (feedback != null) toast(feedback);
     }
 
@@ -2051,6 +2733,7 @@ public class MainActivity extends Activity {
         }
         if (projectUri == null || project == null) { toast("Choose a project first."); return; }
         if (filesDialog != null && filesDialog.isShowing()) return;
+        cancelProjectList();
         final Uri destination = projectUri;
         final Intent folderIntent;
         try {
@@ -2101,6 +2784,7 @@ public class MainActivity extends Activity {
     private void settings() {
         if (touching) return; // A second finger must not take focus from the held microphone.
         if (settingsDialog != null && settingsDialog.isShowing()) return;
+        cancelCaptureForNavigation();
         showSettingsPage(null);
     }
 
@@ -2124,7 +2808,7 @@ public class MainActivity extends Activity {
             settingsLink(content, SettingsPage.PRIVACY.title, "Location and sensor metadata",
                     () -> showSettingsPage(SettingsPage.PRIVACY));
             settingsLink(content, SettingsPage.STORAGE.title, "Save location, imports, and pending saves",
-                    () -> showSettingsPage(SettingsPage.STORAGE));
+                    () -> showSettingsPage(SettingsPage.STORAGE)).setId(R.id.settings_storage);
             settingsLink(content, SettingsPage.APPEARANCE.title, dark ? "Dark mode on" : "Dark mode off",
                     () -> showSettingsPage(SettingsPage.APPEARANCE)).setId(R.id.settings_appearance);
             settingsHelp(content, getString(R.string.app_version_label));
@@ -2140,24 +2824,25 @@ public class MainActivity extends Activity {
         showSettingsDialog(page == null ? "Settings" : page.title, content,
                 page == null ? null : () -> showSettingsPage(null));
         transcriptionSettings = picker;
-        refreshTranscriptionSettings();
+        if (picker != null) {
+            modelPages.add(picker);
+            picker.refresh();
+        }
     }
 
     private void showSettingsDialog(String title, LinearLayout content, Runnable back) {
-        main.removeCallbacks(refreshModelSettings);
-        transcriptionSettings = null;
+        closeModelSettings();
         AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(title)
                 .setView(scroll(content)).setNegativeButton("Done", null);
         if (back != null) builder.setNeutralButton("Back", (clicked, which) -> back.run());
-        AlertDialog previous = settingsDialog;
+        dismissSettings();
         AlertDialog dialog = builder.create();
         settingsDialog = dialog;
-        if (previous != null) previous.dismiss();
         dialog.setOnDismissListener(ignored -> {
             if (settingsDialog == dialog) {
+                cancelCaptureReview();
                 settingsDialog = null;
-                transcriptionSettings = null;
-                main.removeCallbacks(refreshModelSettings);
+                closeModelSettings();
             }
             updateMotionControls();
         });
@@ -2207,7 +2892,7 @@ public class MainActivity extends Activity {
         darkSwitch.setId(R.id.dark_mode_switch);
         darkSwitch.setOnCheckedChangeListener((button, checked) -> {
             preferences.edit().putBoolean("dark_mode", checked).apply();
-            if (settingsDialog != null) settingsDialog.dismiss();
+            dismissSettings();
             recreate();
         });
     }
@@ -2231,6 +2916,160 @@ public class MainActivity extends Activity {
         addAction(content, "Import project ZIP", () -> chooseFolder(PICK_IMPORT));
         addAction(content, "Import an old project folder", () -> chooseFolder(PICK_LEGACY));
         addAction(content, "Retry pending saves", this::retryPending);
+        addAction(content, "Review unsaved captures", this::reviewUnsavedCaptures).setId(R.id.review_unsaved_captures);
+    }
+
+    private boolean readyForRecovery() {
+        if (projectOperation || projectLoading || RecordingService.isBusy() || cameraWorkPending()) {
+            toast("Wait for the current recording or project operation to finish.");
+            return false;
+        }
+        if (project == null || !store.isWorkingProject(projectUri)) {
+            toast("Open the original recording project first.");
+            return false;
+        }
+        return true;
+    }
+
+    private void dismissSettings() {
+        cancelCaptureReview();
+        if (settingsDialog != null) settingsDialog.dismiss();
+    }
+
+    private void cancelCaptureReview() {
+        if (captureReview != null) captureReview.cancel(true);
+        captureReview = null;
+        if (recoveryDialog != null) recoveryDialog.dismiss();
+        recoveryDialog = null;
+    }
+
+    private void showRecoveryDialog(AlertDialog.Builder builder) {
+        if (destroyed || !resumed || settingsDialog == null || !settingsDialog.isShowing()) return;
+        AlertDialog dialog = builder.create();
+        recoveryDialog = dialog;
+        dialog.setOnDismissListener(closed -> {
+            if (recoveryDialog == closed) recoveryDialog = null;
+        });
+        dialog.show();
+    }
+
+    private void reviewUnsavedCaptures() {
+        if (captureReview != null || !readyForRecovery()) return;
+        AlertDialog owner = settingsDialog;
+        Uri destination = projectUri;
+        String projectId = project.optString("id");
+        Button review = owner.findViewById(R.id.review_unsaved_captures);
+        review.setEnabled(false);
+        setTextIfChanged(review, "Checking captures…");
+        captureReview = io.submit(() -> {
+            try {
+                ProjectStore.CaptureReview result = store.reviewUnsavedCaptures(destination, projectId);
+                main.post(() -> {
+                    if (!destroyed && resumed && owner == settingsDialog && owner.isShowing()
+                            && destination.equals(projectUri) && project != null && projectId.equals(project.optString("id")))
+                        showCaptureReview(result);
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    if (owner == settingsDialog) showRecoveryDialog(new AlertDialog.Builder(this)
+                            .setTitle("Unsaved captures").setMessage(errorMessage(error)).setPositiveButton("OK", null));
+                });
+            } finally {
+                main.post(() -> {
+                    if (owner != settingsDialog) return;
+                    captureReview = null;
+                    review.setEnabled(true);
+                    setTextIfChanged(review, "Review unsaved captures");
+                });
+            }
+        });
+    }
+
+    private void showCaptureReview(ProjectStore.CaptureReview result) {
+        List<InterruptedAudio> clips = result.clips();
+        List<InterruptedCamera> cameras = result.cameras();
+        List<ProjectStore.OlderCapture> older = result.older();
+        String unavailable = result.unavailable() == 0 ? ""
+                : "\n\nFiles that could not be verified remain on this device.";
+        if (clips.isEmpty() && cameras.isEmpty() && older.isEmpty()) {
+            showRecoveryDialog(new AlertDialog.Builder(this).setTitle("Unsaved captures")
+                    .setMessage("No interrupted captures or older saves are available to recover in this project." + unavailable)
+                    .setPositiveButton("OK", null));
+            return;
+        }
+        DateTimeFormatter when = DateTimeFormatter.ofPattern("MMM d, yyyy · HH:mm:ss", Locale.getDefault())
+                .withZone(ZoneId.systemDefault());
+        String[] labels = new String[clips.size() + cameras.size() + older.size()];
+        for (int i = 0; i < clips.size(); i++) {
+            InterruptedAudio clip = clips.get(i);
+            String length = clip.durationMs() < 10_000
+                    ? String.format(Locale.getDefault(), "%.2f s", clip.durationMs() / 1000.0) : duration(clip.durationMs());
+            labels[i] = "Interrupted audio · " + when.format(Instant.ofEpochMilli(clip.startedAtMs())) + " · " + length;
+        }
+        for (int i = 0; i < cameras.size(); i++) {
+            InterruptedCamera camera = cameras.get(i);
+            labels[clips.size() + i] = "Interrupted " + camera.kind() + " · "
+                    + when.format(Instant.ofEpochMilli(camera.startedAtMs()))
+                    + " · " + android.text.format.Formatter.formatShortFileSize(this, camera.original().bytes);
+        }
+        for (int i = 0; i < older.size(); i++) {
+            ProjectStore.OlderCapture capture = older.get(i);
+            labels[clips.size() + cameras.size() + i] = (capture.alreadySaved() ? "Saved " : "Older ") + capture.kind() + " · "
+                    + when.format(Instant.ofEpochMilli(capture.startedAtMs()))
+                    + " · " + android.text.format.Formatter.formatShortFileSize(this, capture.original().bytes);
+        }
+        String destination = project.optString("name") + "\n" + folderLabel(projectUri) + unavailable;
+        if (labels.length == 1) confirmCapture(result, 0, labels[0], destination);
+        else showRecoveryDialog(new AlertDialog.Builder(this).setTitle("Choose a capture")
+                .setItems(labels, (dialog, which) -> {
+                    if (recoveryDialog == dialog) confirmCapture(result, which, labels[which], destination);
+                }).setNegativeButton("Cancel", null));
+    }
+
+    private void confirmCapture(ProjectStore.CaptureReview review, int index, String label, String destination) {
+        int cameraIndex = index - review.clips().size();
+        int olderIndex = cameraIndex - review.cameras().size();
+        boolean interrupted = olderIndex < 0;
+        boolean saved = !interrupted && review.older().get(olderIndex).alreadySaved();
+        String detail = cameraIndex < 0
+                ? "This recording may be incomplete. Its end time is estimated from the audio length."
+                : interrupted ? "This file may be incomplete. The time shown is when you requested the capture."
+                : saved ? "The original is already saved in this project. Check it again and clear the pending notice?"
+                : "This file came from an older version of Fieldnote. Only save it if it belongs to this project.";
+        String title = cameraIndex < 0 ? "Recover recording?" : interrupted ? "Recover capture?"
+                : saved ? "Verify saved capture?" : "Save older capture?";
+        showRecoveryDialog(new AlertDialog.Builder(this).setTitle(title)
+                .setMessage(label + "\n\n" + detail + (saved ? "\n\n" : "\n\nSave to ") + destination)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton(interrupted ? "Recover" : saved ? "Verify" : "Save", (dialog, which) -> {
+                    if (dialog != recoveryDialog || !resumed || !readyForRecovery()) return;
+                    AlertDialog owner = settingsDialog;
+                    io.execute(() -> {
+                        try {
+                            if (cameraIndex < 0) {
+                                InterruptedAudio clip = review.clips().get(index);
+                                store.recoverInterruptedAudio(clip);
+                                RecordingService.acknowledgeRecovery(getApplicationContext(), clip);
+                            } else if (interrupted) {
+                                store.recoverInterruptedCamera(review.cameras().get(cameraIndex));
+                            } else {
+                                store.confirmOlderCapture(review.older().get(olderIndex));
+                            }
+                            main.post(() -> {
+                                if (destroyed) return;
+                                refreshPendingEntries();
+                                toast(saved ? "Saved capture verified." : "Capture queued for saving.");
+                            });
+                        } catch (Exception error) {
+                            main.post(() -> {
+                                if (owner == settingsDialog) showRecoveryDialog(new AlertDialog.Builder(this)
+                                        .setTitle("Could not recover capture").setMessage(errorMessage(error))
+                                        .setPositiveButton("OK", null));
+                                else if (!destroyed) toast("Capture recovery failed. " + errorMessage(error));
+                            });
+                        }
+                    });
+                }));
     }
 
     private void addRecordingSettings(LinearLayout content) {
@@ -2238,7 +3077,7 @@ public class MainActivity extends Activity {
         motion.setId(R.id.motion_controls_switch);
         motion.setOnCheckedChangeListener((view, enabled) -> {
             motionControls.setEnabled(enabled);
-            updateMotionControls();
+            updateRecording();
         });
         settingsHelp(content, "Shake once to start. Shake again to stop. Works while Record is open.");
         if (!motionControls.isAvailable())
@@ -2279,7 +3118,7 @@ public class MainActivity extends Activity {
 
     private void chooseSpeechModelFolder(SpeechModel model) {
         if (pendingSpeechModel != null) return;
-        if (modelInstall != null && !modelInstall.finished) {
+        if (changingModels()) {
             showSettingsPage(SettingsPage.TRANSCRIPTION);
             return;
         }
@@ -2294,32 +3133,69 @@ public class MainActivity extends Activity {
     }
 
     private static void startModelInstall(Context app, SpeechModel model, Uri source) {
-        if (SpeechModels.isReady(app, model) || (modelInstall != null && !modelInstall.finished)) return;
-        ModelInstall operation = new ModelInstall(model);
-        modelInstall = operation;
+        if (SpeechModels.isReady(app, model) || changingModels()) return;
+        ModelOperation operation = startModelOperation(model, false);
         new Thread(() -> {
-            try { SpeechModels.install(app, model, source, percent -> operation.percent = percent); }
+            String error = null;
+            try { SpeechModels.install(app, model, source, operation::progress); }
             catch (IOException failure) {
-                operation.error = failure.getMessage() == null ? "Choose the extracted Vosk model folder and try again." : failure.getMessage();
+                error = failure.getMessage() == null ? "Choose the extracted Vosk model folder and try again." : failure.getMessage();
             } catch (RuntimeException unavailable) {
-                operation.error = "Could not read or install the model. Choose the extracted folder and try again.";
-            } finally { operation.finished = true; }
+                error = "Could not read or install the model. Choose the extracted folder and try again.";
+            } finally { operation.finish(error); }
         }, "Fieldnote-model-install").start();
     }
 
-    private static final class ModelInstall {
-        final SpeechModel model;
-        volatile int percent = -1;
-        volatile boolean finished;
-        String error;
-
-        ModelInstall(SpeechModel model) { this.model = model; }
+    private static boolean changingModels() {
+        return modelOperation != null && !modelOperation.finished;
     }
 
-    private void refreshTranscriptionSettings() {
-        main.removeCallbacks(refreshModelSettings);
-        if (destroyed || transcriptionSettings == null || settingsDialog == null || !settingsDialog.isShowing()) return;
-        if (transcriptionSettings.refresh()) main.postDelayed(refreshModelSettings, 300);
+    private static ModelOperation startModelOperation(SpeechModel model, boolean removal) {
+        modelOperation = new ModelOperation(model, removal);
+        for (TranscriptionSettings page : modelPages) page.refresh();
+        return modelOperation;
+    }
+
+    private static final class ModelOperation {
+        private final Handler ui = new Handler(Looper.getMainLooper());
+        final SpeechModel model;
+        final boolean removal;
+        volatile int percent = -1;
+        boolean finished;
+        String error;
+
+        ModelOperation(SpeechModel model, boolean removal) {
+            this.model = model;
+            this.removal = removal;
+        }
+
+        void progress(int value) {
+            if (value == percent) return;
+            percent = value;
+            ui.post(() -> {
+                if (modelOperation != this || finished) return;
+                for (TranscriptionSettings page : modelPages) page.updateProgress();
+            });
+        }
+
+        void finishCleanup(IOException failure) {
+            String message = failure == null ? null : failure.getMessage();
+            if (failure != null && message == null) message = "Check the phone’s storage and try again.";
+            finish(message);
+        }
+
+        void finish(String failure) {
+            ui.post(() -> {
+                error = failure;
+                finished = true;
+                for (TranscriptionSettings page : modelPages) page.refresh();
+            });
+        }
+    }
+
+    private void closeModelSettings() {
+        if (transcriptionSettings != null) modelPages.remove(transcriptionSettings);
+        transcriptionSettings = null;
     }
 
     private final class TranscriptionSettings {
@@ -2343,55 +3219,104 @@ public class MainActivity extends Activity {
                 option.setTextSize(16);
                 option.setMinHeight(dp(48));
                 option.setOnClickListener(view -> {
+                    if (changingModels() && modelOperation.model == model) return;
+                    if (AudioTranscriptionJob.awaitingRecovery(MainActivity.this, model)) {
+                        refresh();
+                        message("Recovering speech model", "Wait for the interrupted model load to be processed, then try again.");
+                        return;
+                    }
                     if (SpeechModels.isReady(MainActivity.this, model)
                             && SpeechModels.isSupported(MainActivity.this, model)) SpeechModels.select(MainActivity.this, model);
-                    if (modelInstall != null && modelInstall.finished && modelInstall.error == null
-                            && modelInstall.model == model) modelInstall = null;
-                    refreshTranscriptionSettings();
+                    if (modelOperation != null && modelOperation.finished) modelOperation = null;
+                    for (TranscriptionSettings page : modelPages) page.refresh();
                 });
                 content.addView(option);
                 TextView details = settingsHelp(content, model.description);
-                Button install = model.downloadUrl == null ? null
+                Button action = model == SpeechModel.SMALL
+                        ? addAction(content, "Clear Small cache", () -> confirmRemoval(model))
                         : addAction(content, "Get " + model.label, () -> showModelInstall(model));
-                choices.add(new ModelChoice(model, option, details, install));
+                choices.add(new ModelChoice(model, option, details, action));
             }
         }
 
-        boolean refresh() {
-            ModelInstall operation = modelInstall;
-            boolean busy = operation != null && !operation.finished;
+        private void confirmRemoval(SpeechModel model) {
+            String size = android.text.format.Formatter.formatShortFileSize(MainActivity.this, model.installedBytes);
+            boolean cache = model == SpeechModel.SMALL;
+            String description = cache
+                    ? "Free about " + size + ". Small stays available offline. The next transcription with Small will need "
+                            + "this space again and may take longer to start. Your recordings and transcripts are unchanged."
+                    : "Free about " + size + " by removing Fieldnote’s installed copy. Your recordings, transcripts, "
+                            + "downloads and extracted folders are unchanged. You can install the model again later.";
+            showPrompt(new AlertDialog.Builder(MainActivity.this)
+                    .setTitle(cache ? "Clear the " + model.label + " cache?" : "Remove " + model.label + "?")
+                    .setMessage(description)
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton(cache ? "Clear" : "Remove", (dialog, which) -> {
+                        if (destroyed || !resumed || transcriptionSettings != this || changingModels()
+                                || settingsDialog == null || !settingsDialog.isShowing()) return;
+                        ModelOperation operation = startModelOperation(model, true);
+                        if (cache) AudioTranscriptionJob.clearSmallCache(getApplicationContext(), operation::finishCleanup);
+                        else AudioTranscriptionJob.removeUnusedModel(getApplicationContext(), model, operation::finishCleanup);
+                    }));
+        }
+
+        void updateProgress() {
+            int percent = modelOperation.percent;
+            progress.setIndeterminate(percent < 0);
+            if (percent >= 0) progress.setProgress(percent);
+        }
+
+        void refresh() {
+            ModelOperation operation = modelOperation;
+            boolean busy = changingModels();
             String message = "";
             if (operation != null) {
-                if (busy) message = "Installing " + operation.model.label + "…";
-                else if (operation.error != null) message = "Could not install " + operation.model.label + ". " + operation.error;
-                else message = operation.model.label + " is ready to select.";
+                if (operation.model == SpeechModel.SMALL) {
+                    if (busy) message = "Clearing Small cache…";
+                    else if (operation.error != null) message = "Could not clear Small cache. " + operation.error;
+                    else message = "Small cache cleared. The model stays available offline.";
+                } else if (busy) message = (operation.removal ? "Removing " : "Installing ") + operation.model.label + "…";
+                else if (operation.error != null) message = (operation.removal ? "Could not remove " : "Could not install ")
+                        + operation.model.label + ". " + operation.error;
+                else message = operation.model.label + (operation.removal ? " removed." : " is ready to select.");
             }
             if (!message.contentEquals(status.getText())) status.setText(message);
             status.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
-            progress.setVisibility(busy ? View.VISIBLE : View.GONE);
-            if (busy) {
-                int percent = operation.percent;
-                progress.setIndeterminate(percent < 0);
-                if (percent >= 0) progress.setProgress(percent);
-            }
+            boolean installing = busy && !operation.removal;
+            progress.setVisibility(installing ? View.VISIBLE : View.GONE);
+            if (installing) updateProgress();
             SpeechModel selected = SpeechModels.selected(MainActivity.this);
+            SpeechModel preferred = SpeechModels.preferred(MainActivity.this);
             for (ModelChoice choice : choices) {
                 boolean ready = SpeechModels.isReady(MainActivity.this, choice.model);
                 boolean supported = SpeechModels.isSupported(MainActivity.this, choice.model);
-                choice.option.setEnabled(ready && supported);
+                choice.option.setEnabled(ready && supported && !(busy && operation.model == choice.model));
                 choice.option.setChecked(selected == choice.model);
                 String description = choice.model.description;
                 if (!supported) description += " Requires a 64-bit phone with enough memory.";
-                else if (SpeechModels.isQuarantined(MainActivity.this, choice.model)) {
+                else if (ready && AudioTranscriptionJob.awaitingRecovery(MainActivity.this, choice.model)) {
+                    description += " Waiting for recovery of an interrupted load.";
+                } else if (ready && SpeechModels.isQuarantined(MainActivity.this, choice.model)) {
                     description += " The last load was interrupted. Select this model again to retry.";
                 }
-                if (!description.contentEquals(choice.details.getText())) choice.details.setText(description);
-                if (choice.install != null) {
-                    choice.install.setVisibility(ready ? View.GONE : View.VISIBLE);
-                    choice.install.setEnabled(!busy && supported);
+                if (choice.model == SpeechModel.SMALL) {
+                    choice.action.setVisibility(SpeechModels.hasSmallCache(MainActivity.this) ? View.VISIBLE : View.GONE);
+                    choice.action.setEnabled(!busy);
+                } else {
+                    boolean keep = ready && preferred == choice.model;
+                    if (keep) description += selected == choice.model ? " Choose another model to remove this one."
+                            : " Tap Small to confirm the switch before removing this model.";
+                    choice.action.setVisibility(keep ? View.GONE : View.VISIBLE);
+                    choice.action.setEnabled(!busy && (ready || supported));
+                    choice.action.setText((ready ? "Remove " : "Get ") + choice.model.label);
+                    choice.action.setOnClickListener(view -> {
+                        if (changingModels() || transcriptionSettings != this) return;
+                        if (ready) confirmRemoval(choice.model);
+                        else showModelInstall(choice.model);
+                    });
                 }
+                if (!description.contentEquals(choice.details.getText())) choice.details.setText(description);
             }
-            return busy;
         }
     }
 
@@ -2399,13 +3324,13 @@ public class MainActivity extends Activity {
         final SpeechModel model;
         final RadioButton option;
         final TextView details;
-        final Button install;
+        final Button action;
 
-        ModelChoice(SpeechModel model, RadioButton option, TextView details, Button install) {
+        ModelChoice(SpeechModel model, RadioButton option, TextView details, Button action) {
             this.model = model;
             this.option = option;
             this.details = details;
-            this.install = install;
+            this.action = action;
         }
     }
 
@@ -2416,7 +3341,9 @@ public class MainActivity extends Activity {
                 .setNeutralButton("Stop receiving", (clicked, which) -> WatchReceiverService.stop(this))
                 .setNegativeButton("Done", null).create();
         watchDialog = dialog;
-        dialog.setOnDismissListener(ignored -> watchDialog = null);
+        dialog.setOnDismissListener(closed -> {
+            if (watchDialog == closed) watchDialog = null;
+        });
         dialog.show();
     }
 
@@ -2454,7 +3381,7 @@ public class MainActivity extends Activity {
                 String address = device.getAddress();
                 labels[i] = (name == null || name.isEmpty() ? "Paired device" : name) + " · " + address.substring(12);
             }
-            new AlertDialog.Builder(this).setTitle("Receive recordings from")
+            showPrompt(new AlertDialog.Builder(this).setTitle("Receive recordings from")
                     .setItems(labels, (dialog, which) -> {
                         try {
                             WatchReceiverService.start(this, devices.get(which).getAddress());
@@ -2462,7 +3389,7 @@ public class MainActivity extends Activity {
                         } catch (SecurityException | IllegalStateException error) {
                             toast("Could not start watch reception. Check Bluetooth and Nearby devices access.");
                         }
-                    }).setNegativeButton("Cancel", null).show();
+                    }).setNegativeButton("Cancel", null));
         } catch (SecurityException error) {
             toast("Allow Nearby devices to receive watch recordings.");
         }
@@ -2482,6 +3409,7 @@ public class MainActivity extends Activity {
         visible = true;
         MetadataCollector.start(this);
         IntentFilter filter = new IntentFilter(RecordingService.ACTION_STATE);
+        filter.addAction(FloatingRecorderService.ACTION_VISIBILITY);
         filter.addAction(ProjectPublisher.ACTION_MEDIA_SAVED);
         filter.addAction(ProjectPublisher.ACTION_STATE);
         filter.addAction(AudioTranscriptionJob.ACTION_TRANSCRIPT_UPDATED);
@@ -2491,27 +3419,33 @@ public class MainActivity extends Activity {
         registerReceiver(recordingReceiver, filter, "com.fieldnote.app.INTERNAL", null, Context.RECEIVER_NOT_EXPORTED);
         receiverRegistered = true;
         ProjectPublisher.kick(this);
+        observedPublication = ProjectPublisher.snapshot();
         AudioTranscriptionJob.kick(this);
-        refreshPendingEntries();
-        main.post(ticker);
+        if (projectOperation || quickMode != QUICK_NONE) refreshPendingEntries();
+        requestRecordingUpdate();
     }
 
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
-        if (quickMode == QUICK_NONE) refreshProject();
+        if (quickMode == QUICK_NONE) {
+            refreshProject();
+            if (restoredNote != null) continueEditors();
+        }
         updateMotionControls();
         continueQuickCapture();
     }
 
     @Override protected void onPause() {
         resumed = false;
+        cancelProjectList();
         if (motionControls != null) motionControls.stop();
         super.onPause();
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (recordButton != null) recordButton.setPulseEnabled(hasFocus);
         // A system permission window can consume the remaining finger events.
         // Only an explicit lock or text entry may keep recording without that hold.
         if (!hasFocus && touching) {
@@ -2525,12 +3459,23 @@ public class MainActivity extends Activity {
             gestureGuide.finish();
         }
         updateMotionControls();
-        if (hasFocus) continueQuickCapture();
+        if (hasFocus) {
+            showPreparedProjects();
+            continueQuickCapture();
+        }
+    }
+
+    private boolean retainCaptureRequest() {
+        return isChangingConfigurations() || permissionRequest || overlayPermissionRequest;
     }
 
     @Override protected void onStop() {
         visible = false;
-        if (!isChangingConfigurations() && !permissionRequest && !overlayPermissionRequest) cancelQuickCapture();
+        releaseSearch();
+        if (!retainCaptureRequest()) {
+            cancelDeferredCamera();
+            cancelQuickCapture();
+        }
         if (motionControls != null) motionControls.stop();
         renderPage();
         clearPendingPhotos();
@@ -2554,19 +3499,19 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         destroyed = true;
+        releaseSearch();
         main.removeCallbacks(continueAfterOverlayHide);
-        main.removeCallbacks(refreshModelSettings);
+        closeModelSettings();
         if (motionControls != null) motionControls.close();
-        if (settingsDialog != null) settingsDialog.dismiss();
-        if (watchDialog != null) watchDialog.dismiss();
-        if (filesDialog != null) filesDialog.dismiss();
+        dismissReadOnlyDialogs();
+        if (projectNameDialog != null) projectNameDialog.dismiss();
+        if (unavailableMarker != null) unavailableMarker.dismiss();
         cancelNotesMotion();
         if (Build.VERSION.SDK_INT >= 33 && notesBackCallback != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(notesBackCallback);
             notesBackCallback = null;
         }
         main.removeCallbacks(ticker);
-        if (entryViewer != null) entryViewer.dismiss();
         if (noteDialog != null) noteDialog.dismiss();
         if (inlineCamera != null) inlineCamera.close();
         io.shutdown();
@@ -2576,15 +3521,33 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
-        out.putInt("quickMode", quickMode);
-        out.putBoolean("quickPermission", quickPermission);
-        out.putBoolean("overlayPermissionRequest", overlayPermissionRequest);
-        if (quickProject != null) out.putString("quickProject", quickProject.toString());
-        out.putString("quickExistingEntry", quickExistingEntry);
+        // Android 8 can save a background task before onStop cancels pending capture.
+        boolean retainCapture = retainCaptureRequest();
+        if (retainCapture) {
+            out.putInt("quickMode", quickMode);
+            out.putBoolean("quickPermission", quickPermission);
+            out.putBoolean("overlayPermissionRequest", overlayPermissionRequest);
+            if (quickProject != null) out.putString("quickProject", quickProject.toString());
+            out.putString("quickExistingEntry", quickExistingEntry);
+        }
         out.putString("pendingName", pendingName); out.putString("nextEntryId", nextEntryId);
-        out.putString("pendingCameraMode", pendingCameraMode); out.putString("pendingCameraEntry", pendingCameraEntry);
+        saveEntryOrigin(out, nextEntryOrigin);
+        if (projectNameDialog != null && projectNameDialog.isShowing()) {
+            EditText name = projectNameDialog.findViewById(R.id.project_name_input);
+            out.putParcelable("projectNameDraft", name.onSaveInstanceState());
+        }
+        if (deferredCapture != null && (retainCapture || "text".equals(deferredCapture.mode))) deferredCapture.save(out);
         out.putBoolean("notesExpanded", notesExpanded);
+        if (projectUri != null) out.putString("notesProject", projectUri.toString());
+        out.putString("notesProjectId", notesProjectId);
+        NotePosition position = readingPosition();
+        if (position != null) {
+            out.putString("readingNote", position.id);
+            out.putInt("readingIndex", position.index);
+            out.putInt("readingOffset", position.offset);
+        }
         out.putString("searchQuery", searchQuery);
+        out.putBoolean("newestFirst", newestFirst);
         out.putString("selectedTag", selectedTag);
         out.putBoolean("markersOnly", markersOnly);
         out.putString("finishingTextToken", finishingTextToken);
@@ -2594,24 +3557,26 @@ public class MainActivity extends Activity {
         if (pendingGestureMarkerProject != null) out.putString("pendingGestureMarkerProject", pendingGestureMarkerProject.toString());
         if ("text".equals(pendingMicAction)) {
             out.putString("pendingMicAction", pendingMicAction);
+            out.putString("pendingMicSession", pendingMicSession);
             if (pendingMicProject != null) out.putString("pendingMicProject", pendingMicProject.toString());
         }
-        out.putBoolean("pendingCameraHeld", pendingCameraHeld);
-        if (pendingTextProject != null) out.putString("pendingTextProject", pendingTextProject.toString());
-        out.putString("pendingTextEntry", pendingTextEntry);
-        if (pendingCameraProject != null) out.putString("pendingCameraProject", pendingCameraProject.toString());
-        out.putBoolean("resumeCameraPermission", resumeCameraPermission);
         out.putBoolean("permissionRequest", permissionRequest);
-        if (noteDialog != null && noteDialog.isShowing() && activeNoteEntryId != null && projectUri != null) {
+        MarkerDraft marker = entryViewer == null ? null : entryViewer.currentMarkerDraft();
+        if (marker == null) marker = restoredMarker;
+        if (marker != null) out.putBundle("markerDraft", marker.save());
+        if (noteDialog != null && noteDialog.isShowing() && activeNote != null) {
             Bundle draft = new Bundle();
-            draft.putString("project", projectUri.toString());
-            draft.putString("entry", activeNoteEntryId);
-            EditText body = noteDialog.findViewById(R.id.note_text_input);
-            EditText title = noteDialog.findViewById(R.id.note_title_input);
-            EditText tags = noteDialog.findViewById(R.id.note_tags_input);
-            draft.putString("text", body == null ? "" : body.getText().toString());
-            draft.putString("title", title == null ? "" : title.getText().toString());
-            draft.putString("tags", tags == null ? "" : tags.getText().toString());
+            draft.putString("project", activeNote.destination.toString());
+            draft.putString("projectId", activeNote.projectId);
+            draft.putBoolean("newCopy", activeNote.projectId == null);
+            draft.putString("projectName", activeNote.name);
+            draft.putString("entry", activeNote.entryId);
+            draft.putBoolean("editing", activeNote.editing);
+            draft.putBoolean("hasMedia", activeNote.hasMedia);
+            saveEntryOrigin(draft, activeNote.origin);
+            NoteFields.save(draft, "text", noteDialog.findViewById(R.id.note_text_input));
+            NoteFields.save(draft, "title", noteDialog.findViewById(R.id.note_title_input));
+            NoteFields.save(draft, "tags", noteDialog.findViewById(R.id.note_tags_input));
             out.putBundle("noteDraft", draft);
         } else if (restoredNote != null) out.putBundle("noteDraft", restoredNote);
         if (pendingImportSource != null) out.putString("pendingImportSource", pendingImportSource.toString());
@@ -2620,16 +3585,41 @@ public class MainActivity extends Activity {
         super.onSaveInstanceState(out);
     }
 
-    private String folderLabel(Uri uri) {
-        if (uri == null) return "No folder selected";
-        try { return DocumentsContract.getDocumentId(uri).replace("primary:", "Internal storage / ").replace(':', '/'); }
-        catch (IllegalArgumentException error) { try { return DocumentsContract.getTreeDocumentId(uri).replace("primary:", "Internal storage / "); } catch (IllegalArgumentException ignored) { return "Selected folder"; } }
-    }
-    private String clock(long timestamp) { return DateTimeFormatter.ofPattern("HH:mm:ss", Locale.getDefault()).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(timestamp)); }
+    private String clock(long timestamp) { return noteTime.format(Instant.ofEpochMilli(timestamp)); }
     private String duration(long milliseconds) { return NoteEntries.duration(milliseconds); }
     private String errorMessage(Exception error) { return error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage(); }
     private void toast(String message) { if (!destroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show(); }
-    private void message(String title, String body) { if (!destroyed && !isFinishing()) new AlertDialog.Builder(this).setTitle(title).setMessage(body).setPositiveButton("OK", null).show(); }
+    private void cancelProjectList() {
+        preparedProjects = null;
+        if (projectListLoad == null) return;
+        projectListGeneration++;
+        projectListLoad.cancel(true);
+        projectListLoad = null;
+    }
+
+    private void dismissReadOnlyDialogs() {
+        cancelProjectList();
+        dismissSettings();
+        if (recordingDialog != null) recordingDialog.dismiss();
+        if (watchDialog != null) watchDialog.dismiss();
+        if (filesDialog != null) filesDialog.dismiss();
+        if (entryViewer != null) entryViewer.dismiss();
+        for (AlertDialog prompt : new ArrayList<>(prompts)) prompt.dismiss();
+    }
+
+    private void showPrompt(AlertDialog.Builder builder) {
+        if (destroyed || isFinishing()) return;
+        cancelProjectList();
+        AlertDialog dialog = builder.create();
+        prompts.add(dialog);
+        dialog.setOnDismissListener(prompts::remove);
+        dialog.show();
+    }
+
+    private void message(String title, String body) {
+        if (quickMode != QUICK_NONE) toast(body);
+        else showPrompt(new AlertDialog.Builder(this).setTitle(title).setMessage(body).setPositiveButton("OK", null));
+    }
     private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
     private LinearLayout row() { LinearLayout view = new LinearLayout(this); view.setOrientation(LinearLayout.HORIZONTAL); view.setGravity(Gravity.CENTER_VERTICAL); view.setBaselineAligned(false); return view; }
     private LinearLayout column() { LinearLayout view = new LinearLayout(this); view.setOrientation(LinearLayout.VERTICAL); return view; }
@@ -2639,10 +3629,74 @@ public class MainActivity extends Activity {
     private GradientDrawable shape(int fill, int radius, int stroke) { GradientDrawable shape = new GradientDrawable(); shape.setColor(fill); shape.setCornerRadius(dp(radius)); shape.setStroke(dp(1), stroke); return shape; }
     private RippleDrawable touchSurface(int fill, int radius, int stroke) { return new RippleDrawable(ColorStateList.valueOf(Color.argb(dark ? 38 : 28, Color.red(accent), Color.green(accent), Color.blue(accent))), shape(fill, radius, stroke), shape(Color.WHITE, radius, Color.TRANSPARENT)); }
     private ScrollView scroll(View child) { ScrollView view = new ScrollView(this); view.addView(child); return view; }
-    private void margin(View child, int top, int bottom) { LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2); params.setMargins(0, dp(top), 0, dp(bottom)); root.addView(child, params); }
-    private void addCard(LinearLayout parent, View child, int gap) { LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2); params.setMargins(0, 0, 0, dp(gap)); parent.addView(child, params); }
     private Button addAction(LinearLayout parent, String title, Runnable action) { Button button = smallButton(title); button.setOnClickListener(v -> action.run()); LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2); params.setMargins(0, dp(8), 0, 0); parent.addView(button, params); return button; }
-    private void empty(String title, String detail) { TextView heading = text(title, 17, ink); heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD); heading.setPadding(dp(5), dp(17), dp(5), dp(10)); entryList.addView(heading); TextView body = text(detail, 13, muted); body.setPadding(dp(5), 0, dp(5), dp(15)); body.setLineSpacing(dp(3), 1f); entryList.addView(body); }
+
+    private final class NotebookLayout extends LinearLayout {
+        NotebookLayout(Context context) { super(context); setOrientation(VERTICAL); }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            if (notesSearch != null && MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
+                boolean browsing = listPage.getVisibility() == VISIBLE;
+                if (browsing) {
+                    int searchHeight = notesSearch.getLayoutParams().height;
+                    int minimumResults = searchHeight + notesSearch.getLineHeight();
+                    int room = MeasureSpec.getSize(heightSpec) - getPaddingTop() - getPaddingBottom()
+                            - searchHeight - minimumResults;
+                    room -= closeNotesButton.getLayoutParams().height;
+                    closeNotesButton.setVisibility(room >= 0 ? VISIBLE : GONE);
+                    room -= tagScroll.getLayoutParams().height;
+                    tagScroll.setVisibility(room >= 0 ? VISIBLE : GONE);
+                    room -= notesHeading.getLayoutParams().height;
+                    notesHeading.setVisibility(room >= 0 ? VISIBLE : GONE);
+                    measureChild(projectHeader, widthSpec, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                    projectHeader.setVisibility(room >= projectHeader.getMeasuredHeight() ? VISIBLE : GONE);
+                } else projectHeader.setVisibility(VISIBLE);
+            }
+            super.onMeasure(widthSpec, heightSpec);
+        }
+    }
+
+    private final class CapturePage extends LinearLayout {
+        private final int padTop, padBottom, gapTop, gapBottom, handleGap;
+
+        CapturePage(Context context, boolean compact) {
+            super(context);
+            setOrientation(VERTICAL);
+            padTop = dp(compact ? 6 : 10);
+            padBottom = dp(compact ? 6 : 14);
+            gapTop = dp(compact ? 4 : 8);
+            gapBottom = compact ? 0 : dp(8);
+            handleGap = dp(compact ? 5 : 11);
+        }
+
+        private int oneLine(TextView text) {
+            return text.getLineHeight() + text.getPaddingTop() + text.getPaddingBottom();
+        }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            if (!touching && MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
+                LayoutParams handle = (LayoutParams) recentHandle.getLayoutParams();
+                LayoutParams card = (LayoutParams) recentCard.getLayoutParams();
+                int latest = padTop + padBottom + handle.height + handleGap + oneLine(recentTitle);
+                int room = MeasureSpec.getSize(heightSpec) - gapTop - gapBottom
+                        - Math.max(recentCard.getMinimumHeight(), latest)
+                        - oneLine(recordStatus) - preferredTitleHeight - markerButton.getLayoutParams().height
+                        - 2 * preferredMicSpacing - dp(MIC_TARGET_DP);
+                boolean tight = room < 0;
+                recentCard.setPadding(dp(18), tight ? 0 : padTop, dp(18), tight ? 0 : padBottom);
+                handle.bottomMargin = tight ? dp(4) : handleGap;
+                card.topMargin = tight ? dp(4) : gapTop;
+                card.bottomMargin = tight ? 0 : gapBottom;
+                room -= oneLine(browseHint);
+                browseHint.setVisibility(room >= 0 ? VISIBLE : GONE);
+                room -= oneLine(recordHelp);
+                recordHelp.setVisibility(room >= 0 ? VISIBLE : GONE);
+                room -= oneLine(recentPreview) + recentPreview.getLineHeight();
+                recentPreview.setVisibility(room >= 0 ? VISIBLE : GONE);
+            }
+            super.onMeasure(widthSpec, heightSpec);
+        }
+    }
 
     /** Reserve text/control space before sizing the mic, including two-line recent previews. */
     private final class CapturePanel extends LinearLayout {
@@ -2654,13 +3708,20 @@ public class MainActivity extends Activity {
                 int reserved = getPaddingTop() + getPaddingBottom();
                 for (int i = 0; i < getChildCount(); i++) {
                     View child = getChildAt(i);
-                    if (child == recordButton || child.getVisibility() == GONE) continue;
+                    if (child == recordButton || child == recordTitle || child.getVisibility() == GONE) continue;
                     measureChildWithMargins(child, widthSpec, 0, heightSpec, 0);
                     LinearLayout.LayoutParams layout = (LinearLayout.LayoutParams) child.getLayoutParams();
                     reserved += child.getMeasuredHeight() + layout.topMargin + layout.bottomMargin;
                 }
                 LinearLayout.LayoutParams mic = (LinearLayout.LayoutParams) recordButton.getLayoutParams();
-                int availableHeight = MeasureSpec.getSize(heightSpec) - reserved - mic.topMargin - mic.bottomMargin;
+                int availableHeight = MeasureSpec.getSize(heightSpec) - reserved;
+                int titleHeight = Math.min(preferredTitleHeight,
+                        Math.max(recordStatus.getMeasuredHeight(), availableHeight - dp(MIC_TARGET_DP)));
+                recordTitle.getLayoutParams().height = titleHeight;
+                availableHeight -= titleHeight;
+                int spacing = Math.min(preferredMicSpacing, Math.max(0, (availableHeight - dp(MIC_TARGET_DP)) / 2));
+                mic.topMargin = mic.bottomMargin = spacing;
+                availableHeight -= 2 * spacing;
                 int availableWidth = MeasureSpec.getSize(widthSpec) - getPaddingLeft() - getPaddingRight();
                 int size = Math.max(0, Math.min(preferredMicSize, Math.min(availableWidth, availableHeight)));
                 mic.width = mic.height = size;

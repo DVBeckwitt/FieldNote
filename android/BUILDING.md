@@ -29,6 +29,23 @@ JVM test results are under `app/build/test-results/testDebugUnitTest/`; the lint
 report is `app/build/reports/lint-results-release.html`. On a Unix-like shell,
 use `./gradlew` with the same tasks; the recorded release validation used Windows.
 
+The default phone APK supports arm64-v8a, armeabi-v7a, x86_64 and x86. It
+compresses the native speech libraries and Android installs the matching set.
+Use this build when the target processor is unknown.
+
+For a smaller installation on a known device, check the primary ABI with
+`adb shell getprop ro.product.cpu.abi`. For example, on an arm64-v8a phone run
+
+```powershell
+.\gradlew.bat --offline -PfieldnoteAbi=arm64-v8a :app:assembleRelease
+```
+
+Choose one of the four ABIs above. This APK loads the libraries directly and
+includes the same offline model. The example produces
+`app/build/outputs/apk/release/app-arm64-v8a-release-unsigned.apk` or
+`app-arm64-v8a-release.apk` with signing configured. Copy any APK you need
+before building a different ABI in the same output directory.
+
 ## Wear OS companion
 
 Build the separate Wear OS app and check the shared Bluetooth framing with:
@@ -43,7 +60,7 @@ The signing configuration below applies to both apps and produces
 variants are non-debuggable. `:wear:assembleDebug` builds a development APK.
 Install the signed release on the
 watch using [Wear OS wireless debugging](https://developer.android.com/training/wearables/get-started/debugging).
-Use `adb -s <watch-serial> install -r <path-to-Fieldnote-Voice-1.0.0.apk>`
+Use `adb -s <watch-serial> install -r <path-to-Fieldnote-Voice-1.1.0.apk>`
 after connecting to the watch. The phone must have a Fieldnote build that
 supports watch reception. An existing phone installation needs an update signed
 with the same certificate. See the [watch setup](GUIDE.md#record-from-a-galaxy-watch).

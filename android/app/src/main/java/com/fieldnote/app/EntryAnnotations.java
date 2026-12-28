@@ -14,10 +14,12 @@ import java.util.Set;
 
 /** Shared validation for optional entry tags and audio-relative markers. */
 final class EntryAnnotations {
+    static final int TEXT_LENGTH = 100_000;
+    static final int TITLE_LENGTH = 200;
+    static final int LABEL_LENGTH = 200;
     private static final int TAG_LIMIT = 24;
     private static final int TAG_LENGTH = 40;
     private static final int MARKER_LIMIT = 1_000;
-    private static final int LABEL_LENGTH = 200;
 
     private EntryAnnotations() { }
 
@@ -79,12 +81,17 @@ final class EntryAnnotations {
         if (!"audio".equals(media.opt("kind")) || transcript == null) {
             throw new IOException("Only audio originals can have a transcript object.");
         }
+        validateTranscriptStatus(transcript, true);
+    }
+
+    static void validateTranscriptStatus(JSONObject transcript, boolean allowPending) throws IOException {
         String status = requiredString(transcript, "status");
         if ("complete".equals(status)) {
             if (requiredString(transcript, "text").length() > OfflineTranscriber.MAX_TRANSCRIPT_CHARS) {
                 throw new IOException("The audio transcript exceeds the supported length.");
             }
-        } else if (transcript.has("text") || !("pending".equals(status) || "no_speech".equals(status) || "failed".equals(status))) {
+        } else if (transcript.has("text") || !("no_speech".equals(status) || "failed".equals(status)
+                || (allowPending && "pending".equals(status)))) {
             throw new IOException("The audio transcript has an invalid status or text.");
         }
     }
@@ -119,6 +126,10 @@ final class EntryAnnotations {
     }
 
     static JSONObject marker(String mediaId, String id, long offsetMs, String label, long markedAt) throws IOException {
+        return marker(mediaId, id, offsetMs, label, Instant.ofEpochMilli(markedAt).toString());
+    }
+
+    static JSONObject marker(String mediaId, String id, long offsetMs, String label, String createdAt) throws IOException {
         requireNonblank(mediaId, "mediaId");
         requireNonblank(id, "id");
         if (label == null) throw new IOException("A marker label must be a string.");
@@ -128,7 +139,7 @@ final class EntryAnnotations {
             result.put("mediaId", mediaId);
             result.put("offsetMs", offsetMs);
             result.put("label", trimWhitespace(label));
-            result.put("createdAt", Instant.ofEpochMilli(markedAt).toString());
+            result.put("createdAt", createdAt);
             validateMarkerArray(new JSONArray().put(result), mediaId, -1);
             return result;
         } catch (JSONException invalid) {
@@ -136,11 +147,15 @@ final class EntryAnnotations {
         }
     }
 
-    /** Optional encoded duration is legacy metadata; malformed values do not invalidate it. */
     static long markerLimit(JSONObject media) throws IOException {
         if (media == null) throw new IOException("The audio original is missing.");
         long duration = requiredLong(media, "durationMs");
         if (duration < 0) throw new IOException("Audio duration cannot be negative.");
+        return timelineDuration(media, duration);
+    }
+
+    /** Optional encoded duration is legacy metadata; malformed values do not invalidate it. */
+    static long timelineDuration(JSONObject media, long duration) {
         Object rawMetadata = media.opt("metadata");
         if (rawMetadata instanceof JSONObject) {
             JSONObject metadata = (JSONObject) rawMetadata;
@@ -180,7 +195,7 @@ final class EntryAnnotations {
         return Normalizer.normalize(tag.substring(start).toLowerCase(Locale.ROOT), Normalizer.Form.NFC);
     }
 
-    private static String trimWhitespace(String text) {
+    static String trimWhitespace(String text) {
         int start = 0;
         int end = text.length();
         while (start < end && isWhitespace(text.codePointAt(start))) start += Character.charCount(text.codePointAt(start));
@@ -217,7 +232,7 @@ final class EntryAnnotations {
     }
 
     private static void validateInstant(String value, String label) throws IOException {
-        try { Instant.parse(value).toEpochMilli(); }
+        try { ProjectTime.parse(value).toEpochMilli(); }
         catch (RuntimeException invalid) { throw new IOException("The annotation contains an invalid " + label + ".", invalid); }
     }
 }

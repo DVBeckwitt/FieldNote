@@ -20,14 +20,11 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.UUID;
 
 /** Receives a finalized, paired watch original into the normal local publication queue. */
 final class WatchRecordingImporter {
-    private static final long MAX_DURATION_MS = 24L * 60 * 60 * 1000;
     private static final Object IMPORT_LOCK = new Object();
     private static final String RECEIPTS_DIRECTORY = "watch-recording-receipts";
 
@@ -37,12 +34,7 @@ final class WatchRecordingImporter {
     static void importRecording(Context context, String clipId, long startedAtMs, long endedAtMs,
                                 long byteCount, InputStream audio) throws IOException {
         UUID id = canonicalId(clipId);
-        if (startedAtMs <= 0 || endedAtMs <= startedAtMs || endedAtMs - startedAtMs > MAX_DURATION_MS) {
-            throw new IOException("The watch recording has invalid capture times.");
-        }
-        if (byteCount < 8 || byteCount > WatchTransfer.MAX_BYTES) {
-            throw new IOException("The watch recording exceeds the supported size or is empty.");
-        }
+        WatchTransfer.validate(new WatchTransfer.Header(id, startedAtMs, endedAtMs, byteCount));
 
         synchronized (IMPORT_LOCK) {
             ProjectStore store = new ProjectStore(context);
@@ -60,25 +52,30 @@ final class WatchRecordingImporter {
                 }
                 if (receipt != null) verifyHeader(receipt, startedAtMs, endedAtMs, byteCount);
                 boolean accepted = receipt != null && receipt.getBoolean("accepted");
-                if (accepted && !store.hasPendingWatchRecording(id)) {
+                ProjectStore.WatchPending pending = store.watchPending(id);
+                if (accepted && pending == ProjectStore.WatchPending.NONE) {
                     if (!receipt.getString("fingerprint").equals(receive(null, audio, byteCount))) {
                         throw new IOException("The watch reused a recording ID with different audio.");
                     }
                     return;
                 }
                 project = store.beginWatchTransfer(project, receipt == null);
+                String projectId = store.knownProjectId(project);
                 if (receipt == null) {
                     // Bind before reading the body so even a partly received clip keeps
                     // its destination if the phone changes projects while disconnected.
-                    receipt = new JSONObject().put("projectUri", project.toString())
+                    receipt = new JSONObject().put("projectUri", project.toString()).put("projectId", projectId)
                             .put("startedAtMs", startedAtMs).put("endedAtMs", endedAtMs)
                             .put("bytes", byteCount).put("accepted", false);
                     writeReceipt(receiptFile, receipt);
+                } else if (receipt.has("projectId") && projectId != null && !projectId.equals(receipt.getString("projectId"))) {
+                    throw new IOException("The watch recording belongs to a different project. Restore that project before retrying.");
                 } else if (!project.toString().equals(receipt.getString("projectUri"))) {
                     writeReceipt(receiptFile, receipt.put("projectUri", project.toString()));
                 }
 
-                String fingerprint = receive(accepted ? null : received, audio, byteCount);
+                File incoming = accepted && pending == ProjectStore.WatchPending.ORIGINAL ? null : received;
+                String fingerprint = receive(incoming, audio, byteCount);
                 if ((accepted || receipt.has("fingerprint")) && !receipt.getString("fingerprint").equals(fingerprint)) {
                     throw new IOException("The watch reused a recording ID with different audio.");
                 }
@@ -86,7 +83,14 @@ final class WatchRecordingImporter {
                     long encodedDurationMs = validateAudio(received);
                     receipt.put("fingerprint", fingerprint).put("encodedDurationMs", encodedDurationMs);
                     writeReceipt(receiptFile, receipt);
-                    store.adoptWatchRecording(id, received);
+                }
+                try (FileInputStream previous = store.prepareWatchRecording(id, incoming, accepted)) {
+                    if (previous != null && (previous.getChannel().size() != byteCount
+                            || !fingerprint.equals(receive(null, previous, byteCount)))) {
+                        throw new IOException("The watch recording differs from the retained original.");
+                    }
+                }
+                if (!accepted) {
                     // Commit the receipt before exposing a finalized journal to the
                     // publisher. After interruption, either the original remains to
                     // stage or it was already published and must never be recreated.
@@ -94,13 +98,35 @@ final class WatchRecordingImporter {
                 }
                 JSONObject metadata = new JSONObject().put("source", "wear-os")
                         .put("encodedDurationMs", receipt.getLong("encodedDurationMs"));
-                store.publishWatchRecording(project, id, startedAtMs, endedAtMs, metadata);
+                String sha256 = ProjectArchive.hex(Base64.decode(fingerprint, Base64.NO_WRAP));
+                store.publishWatchRecording(project, receipt.optString("projectId", null), id,
+                        startedAtMs, endedAtMs, metadata, new ProjectStore.Digest(byteCount, sha256));
             } catch (JSONException failure) {
                 throw new IOException("The watch recording receipt is unreadable.", failure);
             } finally {
                 store.endWatchTransfer();
                 if (received.exists()) received.delete();
             }
+        }
+    }
+
+    static void verifyOlderReceipt(Context context, JSONObject journal, String projectId, ProjectStore.Digest original)
+            throws IOException, JSONException {
+        String capture = journal.getString("captureId");
+        if (!capture.startsWith("capture-watch-")) return;
+        UUID id = canonicalId(capture.substring("capture-watch-".length()));
+        File directory = new File(context.getFilesDir(), RECEIPTS_DIRECTORY);
+        JSONObject receipt = readReceipt(new AtomicFile(new File(directory, id + ".json")));
+        if (receipt == null || !receipt.getBoolean("accepted")
+                || !journal.getString("projectUri").equals(receipt.getString("projectUri"))
+                || !projectId.equals(receipt.optString("projectId", projectId)))
+            throw new IOException("The watch receipt does not confirm this capture.");
+        verifyHeader(receipt, journal.getLong("startedAtMs"), journal.getLong("endedAtMs"), original.bytes);
+        try {
+            if (!original.hex.equals(ProjectArchive.hex(Base64.decode(receipt.getString("fingerprint"), Base64.NO_WRAP))))
+                throw new IOException("The watch recording differs from the original receipt.");
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("The watch receipt is unreadable.", invalid);
         }
     }
 
@@ -115,9 +141,7 @@ final class WatchRecordingImporter {
     }
 
     private static String receive(File target, InputStream audio, long byteCount) throws IOException {
-        MessageDigest digest;
-        try { digest = MessageDigest.getInstance("SHA-256"); }
-        catch (NoSuchAlgorithmException impossible) { throw new IOException("SHA-256 is unavailable.", impossible); }
+        MessageDigest digest = ProjectArchive.sha256();
         try (FileOutputStream output = target == null ? null : new FileOutputStream(target)) {
             DataInputStream input = new DataInputStream(audio);
             byte[] buffer = new byte[64 * 1024];
@@ -160,8 +184,8 @@ final class WatchRecordingImporter {
         }
     }
 
-    private static JSONObject readReceipt(AtomicFile file) throws IOException, JSONException {
-        try { return new JSONObject(new String(file.readFully(), StandardCharsets.UTF_8)); }
+    private static synchronized JSONObject readReceipt(AtomicFile file) throws IOException, JSONException {
+        try { return ProjectJson.parseObject(file.readFully()); }
         catch (FileNotFoundException missing) {
             if (file.getBaseFile().exists()) throw missing;
             return null;
@@ -176,9 +200,9 @@ final class WatchRecordingImporter {
         }
     }
 
-    private static void writeReceipt(AtomicFile file, JSONObject receipt) throws IOException {
+    private static synchronized void writeReceipt(AtomicFile file, JSONObject receipt) throws IOException {
+        byte[] serialized = ProjectJson.encode(receipt.toString());
         FileOutputStream output = file.startWrite();
-        byte[] serialized = receipt.toString().getBytes(StandardCharsets.UTF_8);
         try {
             output.write(serialized);
             file.finishWrite(output);

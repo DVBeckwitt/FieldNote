@@ -108,7 +108,7 @@ public final class RecordingShortcuts {
     /** A purple widget can only stop its displayed original, including after process death. */
     public static Intent recordingWidgetStopIntent(Context context, RecordingService.Snapshot expected) {
         String expectedEntryId = expected == null ? null : expected.entryId;
-        String session = RecordingService.widgetStopToken(expected);
+        String session = RecordingService.sessionToken(expected);
         Intent intent = new Intent(context, RecordingWidgetControlReceiver.class)
                 .setData(new Uri.Builder().scheme("fieldnote").authority("recording-widget").appendPath("stop")
                         .appendPath(expectedEntryId == null ? "unavailable" : expectedEntryId)

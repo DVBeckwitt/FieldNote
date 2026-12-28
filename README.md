@@ -19,7 +19,7 @@ Use **New project** in the top bar to start an editable folder in your chosen st
 
 Works without an account, Google services, or root access. Android 8.0 or newer.
 
-[Download Fieldnote 1.1.0 beta 2](https://github.com/DVBeckwitt/FieldNote/releases/tag/v1.1.0-beta.2) for folder-based projects and selectable offline transcription models. The [stable 1.0.0 release](https://github.com/DVBeckwitt/FieldNote/releases/tag/v1.0.0) provides Fieldnote and the Fieldnote Voice watch companion.
+[Download Fieldnote 1.1.0 and Fieldnote Voice](https://github.com/DVBeckwitt/FieldNote/releases/tag/v1.1.0) for Android phones and Wear OS watches. Install each APK over the existing app on that device to keep its settings and pending recordings.
 
 <img src="docs/screenshot.png" alt="Fieldnote in dark mode, showing the large recording control and latest audio/photo note" width="320">
 

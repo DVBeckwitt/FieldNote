@@ -36,6 +36,12 @@ public final class RecentNoteCard extends LinearLayout {
         dragListener = listener;
     }
 
+    void cancelEntryPress() {
+        cancelPendingInputEvents();
+        if (tracking) cancelNativeTouch(null);
+        setPressed(false);
+    }
+
     @Override public boolean onTouchEvent(MotionEvent event) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {

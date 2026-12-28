@@ -17,6 +17,15 @@ if (useExistingBetaKey && signingFieldsPresent != 0) {
     throw new GradleException('Choose configured release signing or the existing beta key, not both.')
 }
 
+def speechAbis = ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']
+def targetAbi = providers.gradleProperty('fieldnoteAbi').orNull
+if (targetAbi != null) {
+    if (!speechAbis.contains(targetAbi)) {
+        throw new GradleException("fieldnoteAbi must be one of ${speechAbis.join(', ')}.")
+    }
+    base.archivesName.set("app-${targetAbi}")
+}
+
 android {
     namespace 'com.fieldnote.app'
     compileSdk 35
@@ -24,14 +33,20 @@ android {
         applicationId 'com.fieldnote.app'
         minSdk 26
         targetSdk 35
-        versionCode 28
-        versionName '1.1.0-beta.2'
+        versionCode 29
+        versionName '1.1.0'
+        ndk { abiFilters.addAll(targetAbi == null ? speechAbis : [targetAbi]) }
         resValue 'string', 'app_version_label', "Fieldnote ${versionName}"
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+    // A universal APK can compress all four copies and extract only the device ABI.
+    // A single-ABI APK can load its libraries in place without a second copy.
+    packaging {
+        jniLibs { useLegacyPackaging = targetAbi == null }
     }
     signingConfigs {
         if (signingFieldsPresent == releaseSigning.size()) {

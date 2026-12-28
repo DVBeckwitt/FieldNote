@@ -25,6 +25,7 @@ import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -39,13 +40,18 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.Toast;
 
 import org.json.JSONObject;
@@ -62,9 +68,12 @@ public final class FloatingRecorderService extends Service {
     private static final String HIDE = "com.fieldnote.app.HIDE_FLOATING_RECORDER";
     private static final String STOP = "com.fieldnote.app.STOP_FLOATING_RECORDER";
     private static final String CHANNEL = "fieldnote_floating_recorder";
+    static final String ACTION_VISIBILITY = "com.fieldnote.app.FLOATING_MIC_VISIBILITY";
     private static final int NOTIFICATION_ID = 1002;
     private static final int SETUP_NOTIFICATION_ID = 1003;
     private static final int MIC_SIZE_DP = 96;
+    private static final int HANDLE_SIZE_DP = 48;
+    private static final int GRIP_HEIGHT_DP = 32;
     private static final int COMPACT_SIZE_DP = 160;
     private static final int GESTURE_SIZE_DP = 336;
     private static final long HOLD_DELAY_MS = 180;
@@ -76,6 +85,7 @@ public final class FloatingRecorderService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final ArrayDeque<PhotoRequest> photos = new ArrayDeque<>();
+    private boolean pendingVideoMetadata;
     private final String instanceToken = UUID.randomUUID().toString();
     private SharedPreferences preferences;
     private FloatingTextDraft drafts;
@@ -91,10 +101,12 @@ public final class FloatingRecorderService extends Service {
     private InlineCamera camera;
     private AppOpsManager appOps;
     private Uri project;
+    private String projectId;
     private CaptureRef heldCapture, pendingText, pendingVideo, markerCapture;
     private boolean touching, touchClick, stopOnRelease, startedByTouch, closeOnlyTouch;
     private int touchPointerId = -1;
-    private int movePointerId = -1, moveStartX, moveStartY;
+    private int movePointerId = -1, moveStartX, moveStartY, moveSlop;
+    private int travelX, travelY;
     private boolean moving, moveDragged;
     private float moveDownX, moveDownY;
     private boolean destroyed, closing, receiverRegistered, previewAttached, textSaving;
@@ -102,20 +114,27 @@ public final class FloatingRecorderService extends Service {
     private boolean widgetAdmission, widgetCameraAdmission, widgetResolving;
     private long widgetGeneration;
     private int centerX, centerY, gestureSizePx, pendingMarkers, ink, muted;
+    private Rect measuredBounds;
     private float touchX, touchY;
     private String observedError, observedMarkerError;
     private AlertDialog textDialog;
-    private EditText textInput;
     private CaptureRef textCapture;
 
     /** MainActivity admits this only after a project and the required permissions are ready. */
     public static boolean show(Context context, Uri project) {
+        return show(context, project, null);
+    }
+
+    static boolean show(Context context, Uri project, String projectId) {
         if (project == null) return false;
         Context app = context.getApplicationContext();
         if (!Settings.canDrawOverlays(app)) return false;
         try {
-            app.startForegroundService(new Intent(app, FloatingRecorderService.class).setAction(SHOW)
-                    .putExtra("admission", ADMISSION).putExtra("project", project.toString()));
+            Intent intent = new Intent(app, FloatingRecorderService.class).setAction(SHOW)
+                    .putExtra("admission", ADMISSION).putExtra("project", project.toString())
+                    .putExtra("projectId", projectId);
+            if (app.startForegroundService(intent) == null)
+                throw new IllegalStateException("The floating microphone service is unavailable.");
             return true;
         } catch (RuntimeException failure) {
             Toast.makeText(app, "Could not show the floating microphone. " + message(failure), Toast.LENGTH_LONG).show();
@@ -124,6 +143,12 @@ public final class FloatingRecorderService extends Service {
     }
 
     public static boolean isShowing() { return showing; }
+
+    private void setShowing(boolean visible) {
+        if (showing == visible) return;
+        showing = visible;
+        CaptureUpdates.broadcast(this, new Intent(ACTION_VISIBILITY));
+    }
 
     public static boolean isCameraBusy() {
         FloatingRecorderService service = active;
@@ -194,7 +219,7 @@ public final class FloatingRecorderService extends Service {
         if (value == null || !Settings.canDrawOverlays(this)) { dismissOverlay(false); return START_NOT_STICKY; }
         ++widgetGeneration;
         widgetResolving = false;
-        showProject(Uri.parse(value));
+        showProject(Uri.parse(value), intent.getStringExtra("projectId"));
         return START_NOT_STICKY;
     }
 
@@ -232,12 +257,14 @@ public final class FloatingRecorderService extends Service {
                 Uri destination = boundProject != null ? boundProject : store.lastCreatedProject();
                 if (destination == null) throw new java.io.IOException("Create a project in Fieldnote, then tap the widget again.");
                 if (!store.isWorkingProject(destination)) throw new java.io.IOException("Open an editable project in Fieldnote first.");
-                if (store.readCachedProject(destination) == null) store.readProject(destination);
+                JSONObject index = store.readCachedProject(destination);
+                if (index == null) index = store.readProject(destination);
+                String destinationId = boundProject == null ? index.getString("id") : capture.projectId;
                 main.post(() -> {
                     if (destroyed || closing || generation != widgetGeneration) return;
                     widgetResolving = false;
                     if (!Settings.canDrawOverlays(this) || !screenAvailable()) { dismissOverlay(false); return; }
-                    showProject(destination);
+                    showProject(destination, destinationId);
                 });
             } catch (Exception failure) {
                 main.post(() -> {
@@ -252,38 +279,38 @@ public final class FloatingRecorderService extends Service {
     /** Failure stays on the home screen; only an explicit notification tap opens setup. */
     private void widgetSetupRequired(String explanation) {
         toast(explanation);
-        NotificationManager notifications = getSystemService(NotificationManager.class);
-        if (notifications != null) {
+        CaptureUpdates.post(this, SETUP_NOTIFICATION_ID, () -> {
             PendingIntent setup = PendingIntent.getActivity(this, 2004, RecordingShortcuts.overlayIntent(this),
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            Notification notification = new Notification.Builder(this, CHANNEL)
+            return new Notification.Builder(this, CHANNEL)
                     .setSmallIcon(R.drawable.ic_launcher).setContentTitle("Set up the home-screen microphone")
                     .setContentText(explanation).setStyle(new Notification.BigTextStyle().bigText(explanation))
                     .setContentIntent(setup).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).build();
-            try { notifications.notify(SETUP_NOTIFICATION_ID, notification); }
-            catch (RuntimeException ignored) { /* The toast still explains setup if notifications are unavailable. */ }
-        }
+        });
         dismissOverlay(false);
     }
 
-    private void showProject(Uri requested) {
+    private void showProject(Uri requested, String requestedId) {
         RecordingService.Snapshot capture = RecordingService.snapshot();
         // The current original is authoritative; never redirect a live recording.
-        if (RecordingService.isBusy() && capture.projectUri != null) requested = capture.projectUri;
-        if (project != null && !project.equals(requested)
+        if (RecordingService.isBusy() && capture.projectUri != null) {
+            requested = capture.projectUri;
+            requestedId = capture.projectId;
+        }
+        if (requestedId == null) requestedId = store.knownProjectId(requested);
+        boolean changed = !requested.equals(project) || !java.util.Objects.equals(projectId, requestedId);
+        if (project != null && changed
                 && (touching || cameraWorkPending() || textDialog != null || pendingText != null || pendingVideo != null || textSaving)) {
             toast("Finish the current floating capture before switching projects.");
             return;
         }
         project = requested;
+        projectId = requestedId;
         if (surface == null) {
             try { createOverlay(); }
             catch (RuntimeException failure) { toast("Could not show the floating microphone. " + message(failure)); dismissOverlay(false); }
-        }
-        if (!closing) {
-            NotificationManager notifications = getSystemService(NotificationManager.class);
-            if (notifications != null) notifications.cancel(SETUP_NOTIFICATION_ID);
-        }
+        } else if (changed) restoreTextDraft();
+        if (!closing) CaptureUpdates.cancel(this, SETUP_NOTIFICATION_ID);
         updateState();
     }
 
@@ -299,56 +326,23 @@ public final class FloatingRecorderService extends Service {
         windows = visualContext.getSystemService(WindowManager.class);
         ink = Color.parseColor(dark ? "#E8F1FF" : "#17314D");
         muted = Color.parseColor(dark ? "#ABC0DB" : "#536C87");
-        int panel = Color.parseColor(dark ? "#172943" : "#E7F0FF");
-        int accent = Color.parseColor(dark ? "#91C5FF" : "#2C68B2");
-        int recordingColor = Color.parseColor(dark ? "#C69CFF" : "#7C3AED");
-        gesture = new RecordingGesture(dp(RecordingGesture.ACTIVATION_DISTANCE_DP), dp(RecordingGesture.HOME_RADIUS_DP), true);
         surface = new FrameLayout(visualContext);
         surface.setClipChildren(false);
         surface.setClipToPadding(false);
-        guide = new GestureGuideView(visualContext, dp(RecordingGesture.ACTIVATION_DISTANCE_DP), dp(RecordingGesture.HOME_RADIUS_DP), true);
-        guide.configureColors(accent, Color.parseColor(dark ? "#0C1627" : "#F7FAFF"), ink);
-        surface.addView(guide, new FrameLayout.LayoutParams(-1, -1));
-        microphone = new MicrophoneView(visualContext, dark, accent, recordingColor, new MicrophoneView.ActionListener() {
-            @Override public void onPhoto() { microphoneAction("photo"); }
-            @Override public void onVideo() { microphoneAction("video"); }
-            @Override public void onText() { microphoneAction("text"); }
-            @Override public void onMarker() { addMarker(); }
-        });
-        microphone.setId(R.id.record_button);
-        microphone.setClickable(true);
-        microphone.setFocusable(true);
-        microphone.setOnTouchListener(this::recordTouch);
-        microphone.setOnClickListener(view -> {
-            if (touchClick || moving || !captureAllowed()) return;
-            RecordingService.Snapshot capture = RecordingService.snapshot();
-            if (RecordingService.isRecording() && sameProject(capture)) stopCapture(CaptureRef.of(capture));
-            else if (canStartAudio()) { startAudio(); RecordingService.lock(this); }
-        });
-        surface.addView(microphone, new FrameLayout.LayoutParams(dp(MIC_SIZE_DP), dp(MIC_SIZE_DP), Gravity.CENTER));
-        moveHandle = new ImageButton(visualContext);
-        moveHandle.setId(R.id.floating_move_handle);
-        moveHandle.setImageResource(R.drawable.ic_move_handle);
-        moveHandle.setImageTintList(android.content.res.ColorStateList.valueOf(accent));
-        moveHandle.setContentDescription("Move floating microphone");
-        moveHandle.setTooltipText("Drag to move");
-        moveHandle.setPadding(dp(12), dp(4), dp(12), dp(4));
-        android.graphics.drawable.GradientDrawable grip = new android.graphics.drawable.GradientDrawable();
-        grip.setColor(panel);
-        grip.setCornerRadius(dp(16));
-        grip.setStroke(dp(1), accent);
-        moveHandle.setBackground(new android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(0x3391c5ff), grip, null));
-        moveHandle.setOnTouchListener(this::moveTouch);
-        moveHandle.setOnClickListener(view -> toast("Drag this handle to move the microphone. Swipe the mic down-right to close."));
-        moveHandle.setTranslationY(-dp(64));
-        surface.addView(moveHandle, new FrameLayout.LayoutParams(dp(48), dp(32), Gravity.CENTER));
-        measurePosition();
+        if (Build.VERSION.SDK_INT >= 30) {
+            surface.setOnApplyWindowInsetsListener((view, insets) -> {
+                main.removeCallbacks(repositionForInsets);
+                main.post(repositionForInsets);
+                return view.onApplyWindowInsets(insets);
+            });
+        }
+        addMicControls();
+        measurePosition(screenBounds());
         micWindow = overlayParams(dp(COMPACT_SIZE_DP), dp(COMPACT_SIZE_DP));
         micWindow.setTitle("Fieldnote floating microphone");
         placeMicWindow(dp(COMPACT_SIZE_DP));
         windows.addView(surface, micWindow);
-        showing = true;
+        setShowing(true);
         preview = new FrameLayout(visualContext);
         preview.setId(R.id.inline_camera);
         camera = new InlineCamera(visualContext, preview, new InlineCamera.Listener() {
@@ -382,6 +376,49 @@ public final class FloatingRecorderService extends Service {
         restoreTextDraft();
     }
 
+    private void addMicControls() {
+        int panel = Color.parseColor(dark ? "#172943" : "#E7F0FF");
+        int accent = Color.parseColor(dark ? "#91C5FF" : "#2C68B2");
+        int recordingColor = Color.parseColor(dark ? "#C69CFF" : "#7C3AED");
+        gesture = new RecordingGesture(dp(RecordingGesture.ACTIVATION_DISTANCE_DP), dp(RecordingGesture.HOME_RADIUS_DP), true);
+        guide = new GestureGuideView(visualContext, dp(RecordingGesture.ACTIVATION_DISTANCE_DP), dp(RecordingGesture.HOME_RADIUS_DP), true);
+        guide.configureColors(accent, Color.parseColor(dark ? "#0C1627" : "#F7FAFF"), ink);
+        surface.addView(guide, new FrameLayout.LayoutParams(-1, -1));
+        microphone = new MicrophoneView(visualContext, dark, accent, recordingColor, new MicrophoneView.ActionListener() {
+            @Override public void onPhoto() { microphoneAction("photo"); }
+            @Override public void onVideo() { microphoneAction("video"); }
+            @Override public void onText() { microphoneAction("text"); }
+            @Override public void onMarker() { addMarker(); }
+        });
+        microphone.setId(R.id.record_button);
+        microphone.setClickable(true);
+        microphone.setFocusable(true);
+        microphone.setOnTouchListener(this::recordTouch);
+        microphone.setOnClickListener(view -> {
+            if (touchClick || moving || !captureAllowed()) return;
+            RecordingService.Snapshot capture = RecordingService.snapshot();
+            if (RecordingService.isRecording() && sameProject(capture)) stopCapture(CaptureRef.of(capture));
+            else if (canStartAudio()) { startAudio(); RecordingService.lock(this); }
+        });
+        surface.addView(microphone, new FrameLayout.LayoutParams(dp(MIC_SIZE_DP), dp(MIC_SIZE_DP), Gravity.CENTER));
+        moveHandle = new MoveHandle(visualContext);
+        moveHandle.setId(R.id.floating_move_handle);
+        moveHandle.setImageResource(R.drawable.ic_move_handle);
+        moveHandle.setImageTintList(android.content.res.ColorStateList.valueOf(accent));
+        moveHandle.setContentDescription("Move floating microphone");
+        moveHandle.setTooltipText("Drag to move");
+        android.graphics.drawable.GradientDrawable grip = new android.graphics.drawable.GradientDrawable();
+        grip.setColor(panel);
+        grip.setCornerRadius(dp(16));
+        grip.setStroke(dp(1), accent);
+        int inset = dp(HANDLE_SIZE_DP - GRIP_HEIGHT_DP);
+        moveHandle.setBackground(new android.graphics.drawable.InsetDrawable(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x3391c5ff), grip, null), 0, inset, 0, 0));
+        moveHandle.setPadding(dp(12), inset + dp(4), dp(12), dp(4));
+        moveHandle.setTranslationY(-dp((MIC_SIZE_DP + HANDLE_SIZE_DP) / 2));
+        surface.addView(moveHandle, new FrameLayout.LayoutParams(dp(HANDLE_SIZE_DP), dp(HANDLE_SIZE_DP), Gravity.CENTER));
+    }
+
     private final BroadcastReceiver recordingReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) { updateState(); }
     };
@@ -412,76 +449,125 @@ public final class FloatingRecorderService extends Service {
     private void placeMicWindow(int size) {
         // Keep the idle hit area narrow so transparent space beside the handle
         // does not cover unrelated launcher icons. Gesture mode remains square.
-        micWindow.width = size == dp(COMPACT_SIZE_DP) ? dp(MIC_SIZE_DP) : size;
+        boolean compact = size == dp(COMPACT_SIZE_DP);
+        micWindow.width = compact ? dp(MIC_SIZE_DP) : size;
         micWindow.height = size;
+        int spaceAboveMic = compact ? size - micWindow.width : 0;
+        surface.setPadding(0, spaceAboveMic, 0, 0);
         micWindow.x = centerX - micWindow.width / 2;
-        micWindow.y = centerY - size / 2;
+        micWindow.y = centerY - (size + spaceAboveMic) / 2;
     }
 
-    /** Moving has its own hit target and pointer; it never starts or transfers a mic hold. */
-    private boolean moveTouch(View view, MotionEvent event) {
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) {
-            if (!captureAllowed() || touching || cameraWorkPending() || pendingVideo != null
-                    || textDialog != null || pendingText != null || textSaving) return true;
-            main.removeCallbacks(contractGesture);
-            moving = true;
-            moveDragged = false;
-            movePointerId = event.getPointerId(event.getActionIndex());
-            moveDownX = event.getRawX();
-            moveDownY = event.getRawY();
-            moveStartX = centerX;
-            moveStartY = centerY;
-            view.setPressed(true);
-            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+    private final class MoveHandle extends ImageButton {
+        MoveHandle(Context context) {
+            super(context);
+            setClickable(true);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (!canMoveHandle()) return true;
+                main.removeCallbacks(contractGesture);
+                moving = true;
+                moveDragged = false;
+                movePointerId = event.getPointerId(event.getActionIndex());
+                moveDownX = event.getRawX();
+                moveDownY = event.getRawY();
+                moveStartX = centerX;
+                moveStartY = centerY;
+                moveSlop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                setPressed(true);
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                return true;
+            }
+            if (!moving) return true;
+            if (action == MotionEvent.ACTION_MOVE) {
+                int pointer = event.findPointerIndex(movePointerId);
+                if (pointer < 0) { finishMove(true); return true; }
+                float rawX = event.getRawX() + event.getX(pointer) - event.getX();
+                float rawY = event.getRawY() + event.getY(pointer) - event.getY();
+                float dx = rawX - moveDownX, dy = rawY - moveDownY;
+                if (!moveDragged && Math.hypot(dx, dy) <= moveSlop) return true;
+                moveDragged = true;
+                moveMicTo(moveStartX + Math.round(dx), moveStartY + Math.round(dy));
+            } else if (action == MotionEvent.ACTION_CANCEL) {
+                finishMove(true);
+            } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
+                    && event.getPointerId(event.getActionIndex()) == movePointerId) {
+                finishMove(false);
+                if (!moveDragged) performClick();
+            }
             return true;
         }
-        if (!moving) return true;
-        if (action == MotionEvent.ACTION_MOVE) {
-            int pointer = event.findPointerIndex(movePointerId);
-            if (pointer < 0) { finishMove(view, true); return true; }
-            float rawX = event.getRawX() + event.getX(pointer) - event.getX();
-            float rawY = event.getRawY() + event.getY(pointer) - event.getY();
-            float dx = rawX - moveDownX, dy = rawY - moveDownY;
-            moveDragged |= Math.hypot(dx, dy) > android.view.ViewConfiguration.get(this).getScaledTouchSlop();
-            Rect available = screenBounds();
-            int half = gestureSizePx / 2;
-            centerX = Math.max(half, Math.min(available.width() - half, moveStartX + Math.round(dx)));
-            centerY = Math.max(half, Math.min(available.height() - half, moveStartY + Math.round(dy)));
-            updateMicPosition();
-        } else if (action == MotionEvent.ACTION_CANCEL) {
-            finishMove(view, true);
-        } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
-                && event.getPointerId(event.getActionIndex()) == movePointerId) {
-            finishMove(view, false);
+
+        private void finishMove(boolean cancelled) {
+            moving = false;
+            movePointerId = -1;
+            setPressed(false);
+            if (cancelled) moveMicTo(moveStartX, moveStartY);
+            else if (centerX != moveStartX || centerY != moveStartY) savePosition(moveStartX, moveStartY);
+            if (micWindow.height != dp(COMPACT_SIZE_DP)) main.post(contractGesture);
         }
-        return true;
+
+        @Override public boolean performClick() {
+            super.performClick();
+            toast("Drag this handle to move the microphone. Swipe the mic down-right to close.");
+            return true;
+        }
+
+        @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(info);
+            if (!canMoveHandle()) return;
+            int half = gestureSizePx / 2;
+            if (centerY > half) info.addAction(new AccessibilityAction(R.id.floating_move_up, "Move up"));
+            if (centerY < half + travelY) info.addAction(new AccessibilityAction(R.id.floating_move_down, "Move down"));
+            if (centerX > half) info.addAction(new AccessibilityAction(R.id.floating_move_left, "Move left"));
+            if (centerX < half + travelX) info.addAction(new AccessibilityAction(R.id.floating_move_right, "Move right"));
+        }
+
+        @Override public boolean performAccessibilityAction(int action, Bundle args) {
+            int step = dp(MIC_SIZE_DP);
+            if (action == R.id.floating_move_up) return moveBy(0, -step);
+            if (action == R.id.floating_move_down) return moveBy(0, step);
+            if (action == R.id.floating_move_left) return moveBy(-step, 0);
+            if (action == R.id.floating_move_right) return moveBy(step, 0);
+            return super.performAccessibilityAction(action, args);
+        }
+
+        private boolean moveBy(int dx, int dy) {
+            int previousX = centerX, previousY = centerY;
+            if (!canMoveHandle() || !moveMicTo(centerX + dx, centerY + dy)) return false;
+            savePosition(previousX, previousY);
+            return true;
+        }
     }
 
-    private void finishMove(View view, boolean cancelled) {
-        moving = false;
-        movePointerId = -1;
-        view.setPressed(false);
-        if (cancelled) {
-            centerX = moveStartX;
-            centerY = moveStartY;
-        } else {
-            Rect available = screenBounds();
-            int half = gestureSizePx / 2;
-            int spanX = available.width() - gestureSizePx, spanY = available.height() - gestureSizePx;
-            preferences.edit().putFloat("floating_position_x", spanX > 0 ? (float) (centerX - half) / spanX : .5f)
-                    .putFloat("floating_position_y", spanY > 0 ? (float) (centerY - half) / spanY : .5f).apply();
-        }
-        updateMicPosition();
-        main.post(contractGesture);
-        if (!cancelled && !moveDragged) view.performClick();
+    private boolean canMoveHandle() {
+        return !moving && !touching && !cameraWorkPending() && pendingVideo == null
+                && textDialog == null && pendingText == null && !textSaving && captureAllowed();
     }
 
-    private void updateMicPosition() {
-        if (closing || destroyed || surface == null) return;
+    private void savePosition(int previousX, int previousY) {
+        int half = gestureSizePx / 2;
+        SharedPreferences.Editor edit = preferences.edit();
+        if (travelX > 0 && centerX != previousX) edit.putFloat("floating_position_x", (float) (centerX - half) / travelX);
+        if (travelY > 0 && centerY != previousY) edit.putFloat("floating_position_y", (float) (centerY - half) / travelY);
+        edit.apply();
+    }
+
+    private boolean moveMicTo(int x, int y) {
+        if (closing || destroyed || surface == null) return false;
+        int half = gestureSizePx / 2;
+        x = Math.max(half, Math.min(half + travelX, x));
+        y = Math.max(half, Math.min(half + travelY, y));
+        if (x == centerX && y == centerY) return false;
+        centerX = x;
+        centerY = y;
         placeMicWindow(micWindow.height);
         try { windows.updateViewLayout(surface, micWindow); }
-        catch (RuntimeException failure) { dismissOverlay(false); }
+        catch (RuntimeException failure) { dismissOverlay(false); return false; }
+        return true;
     }
 
     private float positionFraction(String key, float fallback) {
@@ -633,14 +719,14 @@ public final class FloatingRecorderService extends Service {
         return power != null && power.isInteractive() && (keyguard == null || !keyguard.isKeyguardLocked());
     }
 
-    private boolean sameProject(RecordingService.Snapshot capture) { return project != null && project.equals(capture.projectUri); }
+    private boolean sameProject(RecordingService.Snapshot capture) { return capture.belongsTo(project, projectId); }
     private boolean cameraWorkPending() { return !photos.isEmpty() || (camera != null && camera.isBusy()); }
     private boolean canStartAudio() {
         return captureAllowed() && !moving && !closeOnlyTouch && !RecordingService.isBusy() && !cameraWorkPending() && pendingVideo == null
                 && textDialog == null && pendingText == null && !textSaving
                 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
     }
-    private void startAudio() { RecordingService.start(this, project, UUID.randomUUID().toString()); updateState(); }
+    private void startAudio() { RecordingService.start(this, project, UUID.randomUUID().toString(), projectId); updateState(); }
 
     private void stopCapture(CaptureRef target) {
         RecordingService.Snapshot capture = RecordingService.snapshot();
@@ -700,11 +786,13 @@ public final class FloatingRecorderService extends Service {
             }
         } else if ("photo".equals(kind)) {
             if (photos.size() >= 8) { toast("Let the pending photos finish before taking more."); return; }
-            photos.addLast(new PhotoRequest(project, audio == null ? UUID.randomUUID().toString() : audio.entry, audio));
+            photos.addLast(new PhotoRequest(project, audio == null ? UUID.randomUUID().toString() : audio.entry,
+                    audio, MetadataCollector.enabled(this)));
             drainActions();
         } else {
             if (camera != null && camera.isRecording()) { stopGestureVideo(); return; }
             pendingVideo = audio == null ? new CaptureRef(project, UUID.randomUUID().toString(), -1) : audio;
+            pendingVideoMetadata = MetadataCollector.enabled(this);
             drainActions();
         }
     }
@@ -735,7 +823,7 @@ public final class FloatingRecorderService extends Service {
                 if (capture.state == RecordingService.State.STARTING || capture.state == RecordingService.State.SAVING) return;
             }
             photos.removeFirst();
-            beginCamera(false, request.project, request.entry);
+            beginCamera(false, request.project, request.entry, request.metadataAllowed);
             return;
         }
         if (pendingVideo != null) {
@@ -744,11 +832,11 @@ public final class FloatingRecorderService extends Service {
             if (capture.state == RecordingService.State.STARTING) return;
             if (target.startedElapsed >= 0 && capture.state != RecordingService.State.RECORDING) { pendingVideo = null; return; }
             pendingVideo = null;
-            beginCamera(true, target.project, target.entry);
+            beginCamera(true, target.project, target.entry, pendingVideoMetadata);
         }
     }
 
-    private void beginCamera(boolean video, Uri destination, String entry) {
+    private void beginCamera(boolean video, Uri destination, String entry, boolean metadataAllowed) {
         if (!captureAllowed() || camera.isBusy()) return;
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             toast("Open Fieldnote and allow camera access to take photos or videos."); return;
@@ -763,7 +851,7 @@ public final class FloatingRecorderService extends Service {
             setForeground(true, microphoneAudio);
             WindowManager.LayoutParams params = previewParams();
             if (!previewAttached) { windows.addView(preview, params); previewAttached = true; }
-            if (video) camera.startVideo(destination, entry); else camera.takePhoto(destination, entry);
+            camera.begin(destination, entry, video, projectId, metadataAllowed);
             if (!camera.isBusy()) { removePreview(); setForeground(false, false); }
         } catch (RuntimeException failure) {
             if (camera.isBusy()) camera.releaseHardware();
@@ -813,29 +901,31 @@ public final class FloatingRecorderService extends Service {
         RecordingService.Snapshot capture = RecordingService.snapshot();
         if (heldCapture != null) heldCapture.matches(capture);
         flushMarkers(capture);
-        boolean audioActive = RecordingService.isRecording();
+        boolean audioActive = capture.state == RecordingService.State.RECORDING || capture.state == RecordingService.State.STARTING;
         boolean videoRecording = camera != null && camera.isRecording();
-        microphone.recording = audioActive || videoRecording;
-        microphone.locked = audioActive && capture.locked;
+        microphone.setCaptureState(audioActive || videoRecording, audioActive && capture.locked);
         microphone.setContentDescription(audioActive && !sameProject(capture)
                 ? "Audio is recording in another project. Swipe down-right to close this control; use the Recorder widget or recording notification to stop audio."
                 : audioActive
-                ? microphone.locked ? "Stop and save locked recording" : "Recording. Slide up to lock or release to save."
+                ? capture.locked ? "Stop and save locked recording" : "Recording. Slide up to lock or release to save."
                 : videoRecording ? "Video recording. Use Stop video in the camera preview, or swipe the microphone down-right to stop and close."
                 : "Floating microphone. Hold to record. Slide up to lock, left for photo, right for video, down for text, or diagonally upper right for a marker.");
-        microphone.invalidate();
-        if (capture.error != null && !capture.error.equals(observedError)) toast(capture.error);
-        observedError = capture.error;
+        String error = sameProject(capture) ? capture.error : null;
+        if (error != null && !error.equals(observedError)) toast(error);
+        observedError = error;
         if (capture.markerError != null && !capture.markerError.equals(observedMarkerError)) toast(capture.markerError);
         observedMarkerError = capture.markerError;
         drainActions();
     }
 
     private void openText(Uri destination, String entry, CaptureRef recording) {
+        openText(destination, entry, recording, projectId, null);
+    }
+
+    private void openText(Uri destination, String entry, CaptureRef recording, String projectId, String restoredText) {
         if (!captureAllowed() || textDialog != null || textSaving) return;
         textCapture = recording;
-        EditText body = new EditText(visualContext);
-        textInput = body;
+        EditText body = NoteFields.create(visualContext);
         body.setId(R.id.note_text_input);
         body.setHint("Write a note…");
         body.setTextColor(ink);
@@ -845,44 +935,61 @@ public final class FloatingRecorderService extends Service {
         body.setGravity(Gravity.TOP);
         body.setPadding(dp(20), dp(12), dp(20), dp(12));
         body.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        String[] editorRevision = {null};
-        AlertDialog dialog = new AlertDialog.Builder(visualContext).setTitle("Text note").setView(body)
+        DraftCopy copy = projectId == null ? new DraftCopy(visualContext, store, destination, ink) : null;
+        View content = body;
+        if (copy != null) {
+            LinearLayout form = new LinearLayout(visualContext);
+            form.setOrientation(LinearLayout.VERTICAL);
+            form.setPadding(dp(16), dp(8), dp(16), dp(8));
+            form.addView(copy.choice);
+            form.addView(body);
+            ScrollView scroll = new ScrollView(visualContext);
+            scroll.addView(form);
+            content = scroll;
+        }
+        FloatingTextDraft.Editor editor = drafts.edit(destination, projectId, entry);
+        AlertDialog dialog = new AlertDialog.Builder(visualContext)
+                .setTitle(copy == null ? "Text note" : "Recover older draft").setView(content)
                 .setPositiveButton("Save", null).setNegativeButton(recording == null ? "Cancel" : "Skip", (ignored, which) -> {
                     finishTextRecording(recording);
-                    drafts.discard(editorRevision[0]);
+                    editor.discard();
                 }).create();
         textDialog = dialog;
         dialog.setCanceledOnTouchOutside(false);
-        dialog.setOnCancelListener(ignored -> { finishTextRecording(recording); drafts.discard(editorRevision[0]); });
+        dialog.setOnCancelListener(ignored -> { finishTextRecording(recording); editor.discard(); });
         dialog.setOnDismissListener(ignored -> {
-            if (textDialog == dialog) { textDialog = null; textInput = null; textCapture = null; }
+            if (textDialog == dialog) { textDialog = null; textCapture = null; }
             updateState();
         });
         dialog.setOnShowListener(ignored -> {
             Button save = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
             save.setId(R.id.note_save);
+            if (copy != null) copy.bind(save);
             save.setOnClickListener(view -> {
                 if (textSaving || closing || destroyed) return;
+                if (copy != null && !copy.confirmed()) return;
+                String expectedId = copy == null ? projectId : copy.projectId;
                 String value = body.getText().toString();
-                if (value.length() > 100000) { body.setError("Use 100,000 characters or fewer."); return; }
+                if (value.length() > EntryAnnotations.TEXT_LENGTH) { body.setError("Use 100,000 characters or fewer."); return; }
                 if (value.trim().isEmpty()) { body.setError("Write some text before saving."); return; }
                 JSONObject metadata = MetadataCollector.snapshot(FloatingRecorderService.this);
-                String submittedRevision = persistDraft(destination, entry, value);
-                if (submittedRevision != null) editorRevision[0] = submittedRevision;
+                String submittedRevision = persistDraft(editor, value, 0);
                 finishTextRecording(recording);
                 textSaving = true;
                 body.setEnabled(false);
+                if (copy != null) copy.choice.setEnabled(false);
                 save.setEnabled(false);
                 dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
                 dialog.setCancelable(false);
-                io.execute(() -> {
+                ProjectStore.EDITS.execute(() -> {
                     try {
-                        store.saveText(destination, entry, value, metadata);
+                        store.editEntry(destination, entry, null, value, metadata, null, true, expectedId);
+                        CaptureUpdates.entrySaved(this, destination, entry);
                         main.post(() -> {
                             // This old service may already be gone and a newer editor
                             // may own the same entry. Check/remove one revision atomically
                             // on the main thread shared by every editor instance.
-                            drafts.discard(submittedRevision);
+                            drafts.discard(destination, submittedRevision);
                             textSaving = false;
                             if (!destroyed && textDialog == dialog) dialog.dismiss();
                             if (closing) finishClosing();
@@ -893,10 +1000,11 @@ public final class FloatingRecorderService extends Service {
                             if (destroyed) return;
                             if (closing) { finishClosing(); return; }
                             save.setEnabled(true);
+                            if (copy != null) copy.choice.setEnabled(true);
                             body.setEnabled(true);
                             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
                             dialog.setCancelable(true);
-                            body.setError("Not saved. " + message(failure));
+                            body.setError("Save not confirmed. " + message(failure));
                         });
                     }
                 });
@@ -910,17 +1018,23 @@ public final class FloatingRecorderService extends Service {
         body.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-                if (!textSaving) {
-                    String revision = persistDraft(destination, entry, s.toString());
-                    if (revision != null) editorRevision[0] = revision;
-                }
+                if (!textSaving) persistDraft(editor, s, start);
             }
             @Override public void afterTextChanged(Editable editable) { }
         });
-        try { dialog.show(); body.requestFocus(); }
+        try {
+            dialog.show();
+            body.requestFocus();
+            if (restoredText != null) {
+                body.setText(restoredText);
+                body.setSelection(body.length());
+            }
+            NoteFields.limit(body, EntryAnnotations.TEXT_LENGTH);
+        }
         catch (RuntimeException failure) {
             finishTextRecording(recording);
-            textDialog = null; textInput = null; textCapture = null;
+            if (dialog.isShowing()) dialog.dismiss();
+            textDialog = null; textCapture = null;
             toast("Could not open the text note. " + message(failure));
         }
     }
@@ -931,22 +1045,24 @@ public final class FloatingRecorderService extends Service {
         stopCapture(capture);
     }
 
-    private String persistDraft(Uri destination, String entry, String text) {
+    private String persistDraft(FloatingTextDraft.Editor editor, CharSequence text, int start) {
         if (active != this || closing || destroyed) return null;
         try {
-            return drafts.write(destination, entry, text);
+            return editor.changed(text, start);
         } catch (Exception ignored) { /* The still-open editor retains the text. */ }
         return null;
     }
 
     private void restoreTextDraft() {
         try {
-            String stored = drafts.read();
+            String stored = drafts.read(project);
             JSONObject draft = new JSONObject(stored == null ? "{}" : stored);
             String entry = draft.optString("entry"), text = draft.optString("text");
             if (project.toString().equals(draft.optString("project")) && !entry.isEmpty() && !text.isEmpty()) {
-                openText(project, entry, null);
-                if (textInput != null) { textInput.setText(text); textInput.setSelection(text.length()); }
+                String owner = draft.isNull("projectId") ? null : draft.optString("projectId");
+                if (owner != null && owner.trim().isEmpty()) owner = null;
+                if (owner == null && !draft.optBoolean("newCopy")) entry = UUID.randomUUID().toString();
+                openText(project, entry, null, owner, text);
             }
         } catch (Exception ignored) { }
     }
@@ -981,7 +1097,7 @@ public final class FloatingRecorderService extends Service {
         closing = true;
         ++widgetGeneration;
         widgetResolving = false;
-        showing = false;
+        setShowing(false);
         moving = false;
         movePointerId = -1;
         touching = false;
@@ -1033,7 +1149,7 @@ public final class FloatingRecorderService extends Service {
     @Override public void onDestroy() {
         if (!closing) dismissOverlay(false);
         destroyed = true;
-        showing = false;
+        setShowing(false);
         if (active == this) active = null;
         main.removeCallbacksAndMessages(null);
         if (receiverRegistered) {
@@ -1068,18 +1184,30 @@ public final class FloatingRecorderService extends Service {
         return new Rect(0, 0, size.x, size.y);
     }
 
-    private void measurePosition() {
-        Rect available = screenBounds();
+    private void measurePosition(Rect available) {
+        measuredBounds = available;
         gestureSizePx = Math.min(dp(GESTURE_SIZE_DP), Math.min(available.width(), available.height()));
         if (gestureSizePx < dp(2 * (RecordingGesture.ACTIVATION_DISTANCE_DP + GestureGuideView.TARGET_OUTSET_DP)))
             throw new IllegalStateException("The display is too small for the floating microphone gestures.");
         int half = gestureSizePx / 2;
-        int spanX = Math.max(0, available.width() - gestureSizePx);
-        int spanY = Math.max(0, available.height() - gestureSizePx);
-        float fallbackY = spanY == 0 ? .5f : Math.max(0, 1f - (float) dp(40) / spanY);
-        centerX = half + Math.round(positionFraction("floating_position_x", .5f) * spanX);
-        centerY = half + Math.round(positionFraction("floating_position_y", fallbackY) * spanY);
+        travelX = Math.max(0, available.width() - gestureSizePx);
+        travelY = Math.max(0, available.height() - gestureSizePx);
+        float fallbackY = travelY == 0 ? .5f : Math.max(0, 1f - (float) dp(40) / travelY);
+        centerX = half + Math.round(positionFraction("floating_position_x", .5f) * travelX);
+        centerY = half + Math.round(positionFraction("floating_position_y", fallbackY) * travelY);
     }
+
+    // A density change can arrive before the new system bar dimensions.
+    private final Runnable repositionForInsets = () -> {
+        if (closing || destroyed || moving || touching || surface == null || !surface.isAttachedToWindow()) return;
+        try {
+            Rect available = screenBounds();
+            if (available.equals(measuredBounds)) return;
+            measurePosition(available);
+            placeMicWindow(dp(COMPACT_SIZE_DP));
+            windows.updateViewLayout(surface, micWindow);
+        } catch (RuntimeException failure) { dismissOverlay(false); }
+    };
 
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
@@ -1094,6 +1222,7 @@ public final class FloatingRecorderService extends Service {
         touchPointerId = -1;
         moving = false;
         movePointerId = -1;
+        if (moveHandle != null) moveHandle.setPressed(false);
         heldCapture = null;
         microphone.home();
         guide.finish();
@@ -1101,7 +1230,12 @@ public final class FloatingRecorderService extends Service {
         stopGestureVideo();
         if (camera != null && camera.isBusy()) camera.releaseHardware();
         try {
-            measurePosition();
+            measurePosition(screenBounds());
+            if (microphone.getLayoutParams().width != dp(MIC_SIZE_DP)) {
+                surface.removeAllViews();
+                addMicControls();
+                updateState();
+            }
             placeMicWindow(dp(COMPACT_SIZE_DP));
             windows.updateViewLayout(surface, micWindow);
         } catch (RuntimeException failure) { dismissOverlay(false); }
@@ -1128,10 +1262,5 @@ public final class FloatingRecorderService extends Service {
         }
     }
 
-    private static final class PhotoRequest {
-        final Uri project;
-        final String entry;
-        final CaptureRef audio;
-        PhotoRequest(Uri project, String entry, CaptureRef audio) { this.project = project; this.entry = entry; this.audio = audio; }
-    }
+    private record PhotoRequest(Uri project, String entry, CaptureRef audio, boolean metadataAllowed) {}
 }

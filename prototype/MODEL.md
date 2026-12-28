@@ -26,14 +26,25 @@ location. The UI owns localStorage persistence.
 - `projectManifest(project)`: returns a detached, JSON-compatible metadata index
   preview with relative `media/…` paths and per-entry media relationships. It
   explicitly states that the media binaries do not exist.
+- `folderPreview(project)` returns the total file count and references to the
+  four most recent captures. Ties keep their original project order.
 - `restoreState(raw)`: parses a JSON string (or accepts an object), validates
   structural invariants, and returns an independent copy. Missing, corrupt, or
-  incompatible saved data returns a new sample state.
+  incompatible saved data returns a new sample state. If only the storage label
+  is missing or damaged, it is recovered from the project folder when possible.
+- `readSavedState(raw)` returns `null` on invalid input. The preview keeps an
+  unreadable notebook intact until the user confirms a reset.
+- `keepsCaptures(next, local)` checks project, entry and media IDs in creation
+  order before accepting a change from another tab. Browser writes can race.
+  If a change would remove a local capture, the preview keeps the local copy
+  on screen and warns the user to export before reloading.
 
 New entries append in creation order. A timeline may sort entries by `createdAt`.
 Each media item has its own `startedAt`, `endedAt`, `durationMs`, `simulated: true`,
 and `metadata`. The metadata contains browser timezone information and explicit
-unavailable/simulated sensor states. Sample media additionally have
+unavailable/simulated sensor states. When the clock moves back past the start
+of a simulated recording, the UI calculates its end from elapsed time and sets
+`metadata.clockAdjusted` to true. Sample media additionally have
 `metadata.sample: true`. Optional sample entry titles are UI demonstration text.
 No project manifest depends on an absolute filesystem path or a hidden database.
 

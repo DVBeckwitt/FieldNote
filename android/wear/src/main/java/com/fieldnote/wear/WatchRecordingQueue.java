@@ -2,8 +2,11 @@ package com.fieldnote.wear;
 
 import android.content.Context;
 
+import com.fieldnote.watchlink.WatchTransfer;
+
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -13,7 +16,11 @@ final class WatchRecordingQueue {
     private static final String DIRECTORY = "pending-recordings";
     private static final String EXTENSION = ".m4a";
 
-    record Capture(UUID id, long startedAtMillis, long endedAtMillis, File file) { }
+    record Capture(UUID id, long startedAtMillis, long endedAtMillis, File file) {
+        WatchTransfer.Header header(long size) {
+            return new WatchTransfer.Header(id, startedAtMillis, endedAtMillis, size);
+        }
+    }
 
     private WatchRecordingQueue() { }
 
@@ -30,17 +37,20 @@ final class WatchRecordingQueue {
     static Capture commit(File temporary, UUID id, long startedAtMillis, long endedAtMillis) throws IOException {
         File completed = new File(temporary.getParentFile(),
                 id + "_" + startedAtMillis + "_" + endedAtMillis + EXTENSION);
-        if (temporary.length() == 0 || !temporary.renameTo(completed)) {
-            throw new IOException("Cannot finalize watch recording");
-        }
-        return new Capture(id, startedAtMillis, endedAtMillis, completed);
+        Capture capture = new Capture(id, startedAtMillis, endedAtMillis, completed);
+        WatchTransfer.validate(capture.header(temporary.length()));
+        Files.move(temporary.toPath(), completed.toPath());
+        return capture;
     }
 
-    static List<Capture> pending(Context context) {
+    static List<Capture> pending(Context context) throws IOException {
         List<Capture> captures = new ArrayList<>();
         File directory = new File(context.getFilesDir(), DIRECTORY);
         File[] files = directory.listFiles();
-        if (files == null) return captures;
+        if (files == null) {
+            if (Files.notExists(directory.toPath())) return captures;
+            throw new IOException("Cannot read the saved watch recordings.");
+        }
         for (File file : files) {
             String name = file.getName();
             if (!file.isFile() || !name.endsWith(EXTENSION)) continue;

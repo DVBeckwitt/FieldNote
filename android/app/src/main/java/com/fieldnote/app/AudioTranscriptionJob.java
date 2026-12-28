@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PersistableBundle;
 import android.util.AtomicFile;
+import android.util.Log;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -22,6 +23,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -30,6 +33,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 
 /** Transcribes durable audio off the capture and publication workers. */
 public final class AudioTranscriptionJob extends JobService {
@@ -48,18 +52,19 @@ public final class AudioTranscriptionJob extends JobService {
         return thread;
     });
     private static Run active;
-    private static boolean finishing;
+    private static volatile SpeechModel openingModel;
+    private static String finishingToken;
     private static boolean backingOff;
     private static long generation;
 
     static void enqueue(Context context, Uri project, String projectId, String mediaId, String sha256)
             throws IOException {
         Context app = context.getApplicationContext();
-        Request request = new Request(project, projectId, mediaId, sha256.toLowerCase(Locale.ROOT),
-                SpeechModels.selected(app));
-        File path = recordPath(app, request);
         boolean newlyQueued;
         synchronized (QUEUE) {
+            Request request = new Request(project, projectId, mediaId, sha256.toLowerCase(Locale.ROOT),
+                    SpeechModels.selected(app));
+            File path = recordPath(app, request);
             newlyQueued = !path.isFile() && !backup(path).isFile();
             if (newlyQueued) write(path, request);
             else {
@@ -69,16 +74,82 @@ public final class AudioTranscriptionJob extends JobService {
         synchronized (SCHEDULER) {
             if (newlyQueued) generation++;
             // A recording in an inaccessible folder must not delay a new recording.
-            if (active == null && !finishing) schedule(app, newlyQueued && backingOff);
+            if (active == null && finishingToken == null) schedule(app, newlyQueued && backingOff);
+        }
+    }
+
+    static void removeUnusedModel(Context context, SpeechModel model, Consumer<IOException> complete) {
+        if (model == SpeechModel.SMALL) {
+            complete.accept(new IOException("Small is bundled with Fieldnote."));
+            return;
+        }
+        scheduleCleanup(context, model, complete);
+    }
+
+    static void clearSmallCache(Context context, Consumer<IOException> complete) {
+        scheduleCleanup(context, SpeechModel.SMALL, complete);
+    }
+
+    private static void scheduleCleanup(Context context, SpeechModel model, Consumer<IOException> complete) {
+        Context app = context.getApplicationContext();
+        synchronized (SCHEDULER) {
+            if (active == null) {
+                // Cancelled jobs may still hold native handles until the worker closes the engine.
+                WORKER.execute(() -> {
+                    IOException failure = null;
+                    try { clearModelFiles(app, model); }
+                    catch (IOException error) { failure = error; }
+                    catch (RuntimeException error) { failure = new IOException("Could not access model storage.", error); }
+                    complete.accept(failure);
+                });
+                return;
+            }
+        }
+        complete.accept(new IOException("Wait for the current transcription to finish."));
+    }
+
+    private static void clearModelFiles(Context app, SpeechModel model) throws IOException {
+        synchronized (model) {
+            if (model.id.equals(modelLoadState(app).getString(LOADING_LARGE_MODEL, null))) {
+                throw new IOException("Wait for recovery of the interrupted model load.");
+            }
+            SpeechModels.clearStaging(app, model);
+            Set<File> checked = records(app);
+            for (File path : checked) {
+                Request request;
+                try { request = readQueued(app, path); }
+                catch (IOException invalid) {
+                    throw new IOException("Could not check the transcription queue.", invalid);
+                }
+                if (request.model == model && request.result == null) {
+                    throw new IOException("A queued transcription still uses this model.");
+                }
+            }
+            synchronized (QUEUE) {
+                // Only this worker updates existing records. Captures can add new ones between reads.
+                if (!checked.equals(records(app))) throw new IOException("The transcription queue changed. Please try again.");
+                if (model == SpeechModel.SMALL) SpeechModels.stageSmallCacheCleanup(app);
+                else SpeechModels.stageRemoval(app, model);
+            }
+            try { SpeechModels.clearStaging(app, model); }
+            catch (IOException | RuntimeException failure) {
+                throw new IOException("Restart Fieldnote to retry freeing model storage.", failure);
+            }
         }
     }
 
     /** Startup fallback for work left in private storage after process or system interruption. */
     static void kick(Context context) {
         Context app = context.getApplicationContext();
-        MAIN.post(() -> {
+        WORKER.execute(() -> {
+            clearTranscriptInput(transcriptInput(app));
+            try {
+                if (!modelLoadState(app).contains(LOADING_LARGE_MODEL) && records(app).isEmpty()) return;
+            } catch (IOException | SecurityException unavailable) {
+                // An inaccessible queue still needs Android's retry and backoff.
+            }
             synchronized (SCHEDULER) {
-                if (active != null || finishing) return;
+                if (active != null || finishingToken != null) return;
                 try { schedule(app, false); }
                 catch (IOException ignored) { /* The next capture or startup can retry the durable queue. */ }
             }
@@ -115,8 +186,13 @@ public final class AudioTranscriptionJob extends JobService {
     }
 
     @Override public boolean onStopJob(JobParameters params) {
+        return stopRun(params.getExtras().getString(EXTRA_TOKEN, ""));
+    }
+
+    private static boolean stopRun(String token) {
         synchronized (SCHEDULER) {
-            if (active == null || !active.token.equals(params.getExtras().getString(EXTRA_TOKEN, ""))) return false;
+            if (active == null) return token.equals(finishingToken) && backingOff;
+            if (!active.token.equals(token)) return false;
             active.work.cancel(true);
             active = null;
             backingOff = true;
@@ -140,7 +216,7 @@ public final class AudioTranscriptionJob extends JobService {
                 start(run);
                 return;
             }
-            finishing = true;
+            finishingToken = run.token;
             active = null;
             backingOff = retry;
             jobFinished(run.params, retry);
@@ -149,7 +225,8 @@ public final class AudioTranscriptionJob extends JobService {
         // have queued work between that message and the end of the finishing turn.
         MAIN.post(() -> {
             synchronized (SCHEDULER) {
-                finishing = false;
+                if (!run.token.equals(finishingToken)) return;
+                finishingToken = null;
                 if (active != null || generation == run.generation) return;
                 try { schedule(getApplicationContext(), true); }
                 catch (IOException ignored) { /* The durable request is available for startup recovery. */ }
@@ -157,13 +234,25 @@ public final class AudioTranscriptionJob extends JobService {
         });
     }
 
+    private static File transcriptInput(Context app) {
+        return new File(app.getCacheDir(), "offline-transcription-input.m4a");
+    }
+
+    private static void clearTranscriptInput(File input) {
+        try {
+            if (Files.isRegularFile(input.toPath(), LinkOption.NOFOLLOW_LINKS)) Files.deleteIfExists(input.toPath());
+        } catch (IOException | SecurityException failure) {
+            Log.w("Fieldnote", "Could not remove the temporary transcription input.");
+        }
+    }
+
     private static boolean process(Context app) {
         // Recover before reading any queue entry. A different request using the same model
         // might otherwise reach native code before the request that killed the process.
         try { recoverAbandonedModelLoad(app); }
-        catch (IOException unavailable) { return true; }
+        catch (IOException | RuntimeException unavailable) { return true; }
         ProjectStore store = new ProjectStore(app);
-        File original = new File(app.getCacheDir(), "offline-transcription-input.m4a");
+        File original = transcriptInput(app);
         OfflineTranscriber engine = null;
         SpeechModel engineModel = null;
         boolean retry = false;
@@ -171,9 +260,7 @@ public final class AudioTranscriptionJob extends JobService {
             for (File path : records(app)) {
                 try {
                     checkInterrupted();
-                    Request request;
-                    synchronized (QUEUE) { request = read(path); }
-                    if (!path.equals(recordPath(app, request))) throw new IOException("Unexpected transcription record identity.");
+                    Request request = readQueued(app, path);
                     if (request.result == null) {
                         if (SpeechModels.isQuarantined(app, request.model)) {
                             request.result = result("failed", "");
@@ -195,10 +282,10 @@ public final class AudioTranscriptionJob extends JobService {
                                         (nextTimeUs, recognized) -> checkpoint(path, request, nextTimeUs, recognized)).trim();
                                 request.result = result(text.isEmpty() ? "no_speech" : "complete", text);
                             } catch (InterruptedIOException stopped) { return true; }
-                            catch (CheckpointWriteFailure failure) { throw failure; }
+                            catch (CheckpointWriteFailure | SpeechModels.InsufficientSpace failure) { throw failure; }
                             catch (IOException | RuntimeException | LinkageError | OutOfMemoryError failed) {
                                 request.result = result("failed", "");
-                            } finally { original.delete(); }
+                            } finally { clearTranscriptInput(original); }
                         }
                         checkInterrupted();
                         synchronized (QUEUE) { write(path, request); }
@@ -210,12 +297,15 @@ public final class AudioTranscriptionJob extends JobService {
                 } catch (InterruptedIOException paused) { return true; }
                 catch (IOException | JSONException | RuntimeException failure) {
                     // Other recordings can finish while this request waits for storage.
+                    clearTranscriptInput(original);
                     retry = true;
                 }
             }
             return retry;
+        } catch (IOException | SecurityException unavailable) {
+            return true;
         } finally {
-            original.delete();
+            clearTranscriptInput(original);
             closeEngine(engine);
         }
     }
@@ -228,6 +318,11 @@ public final class AudioTranscriptionJob extends JobService {
 
     private static SharedPreferences modelLoadState(Context app) {
         return app.getSharedPreferences("fieldnote-transcription", Context.MODE_PRIVATE);
+    }
+
+    static boolean awaitingRecovery(Context app, SpeechModel model) {
+        return model.isLarge() && model.id.equals(modelLoadState(app).getString(LOADING_LARGE_MODEL, null))
+                && openingModel != model;
     }
 
     private static void recoverAbandonedModelLoad(Context app) throws IOException {
@@ -243,9 +338,15 @@ public final class AudioTranscriptionJob extends JobService {
 
     private static OfflineTranscriber loadEngine(Context app, SpeechModel model) throws IOException {
         if (!model.isLarge()) return new OfflineTranscriber(app, model);
-        if (SpeechModels.isQuarantined(app, model)) {
+        if (awaitingRecovery(app, model) || SpeechModels.isQuarantined(app, model)) {
             throw new IOException("The previous load of this speech model was interrupted.");
         }
+        openingModel = model;
+        try { return loadLargeEngine(app, model); }
+        finally { openingModel = null; }
+    }
+
+    private static OfflineTranscriber loadLargeEngine(Context app, SpeechModel model) throws IOException {
         SharedPreferences state = modelLoadState(app);
         // Native allocation can kill the whole process without running Java catch blocks.
         if (!state.edit().putString(LOADING_LARGE_MODEL, model.id).commit()) {
@@ -289,10 +390,7 @@ public final class AudioTranscriptionJob extends JobService {
     }
 
     private static void broadcast(Context app, Uri project) {
-        try {
-            app.sendBroadcast(new Intent(ACTION_TRANSCRIPT_UPDATED).setPackage(app.getPackageName())
-                    .putExtra("projectUri", project.toString()), "com.fieldnote.app.INTERNAL");
-        } catch (RuntimeException ignored) { /* The next verified read still contains the result. */ }
+        CaptureUpdates.broadcast(app, new Intent(ACTION_TRANSCRIPT_UPDATED).putExtra("projectUri", project.toString()));
     }
 
     private static void checkInterrupted() throws InterruptedIOException {
@@ -309,12 +407,15 @@ public final class AudioTranscriptionJob extends JobService {
 
     private static File backup(File path) { return new File(path.getPath() + ".bak"); }
 
-    private static Set<File> records(Context app) {
+    private static Set<File> records(Context app) throws IOException {
         synchronized (QUEUE) {
             File dir = directory(app);
             File[] paths = dir.listFiles((ignored, name) -> name.endsWith(".json") || name.endsWith(".json.bak"));
             Set<File> records = new LinkedHashSet<>();
-            if (paths == null) return records;
+            if (paths == null) {
+                if (Files.notExists(dir.toPath())) return records;
+                throw new IOException("The transcription queue cannot be read.");
+            }
             for (File path : paths) {
                 String name = path.getName();
                 records.add(name.endsWith(".bak") ? new File(dir, name.substring(0, name.length() - 4)) : path);
@@ -323,21 +424,34 @@ public final class AudioTranscriptionJob extends JobService {
         }
     }
 
+    private static Request readQueued(Context app, File path) throws IOException {
+        Request request = read(path);
+        if (!path.equals(recordPath(app, request))) throw new IOException("Unexpected transcription record identity.");
+        return request;
+    }
+
     private static Request read(File path) throws IOException {
-        try {
+        byte[] bytes;
+        synchronized (QUEUE) {
             if (path.length() > MAX_RECORD_BYTES || backup(path).length() > MAX_RECORD_BYTES) {
                 throw new IOException("Transcription queue record exceeds its size limit.");
             }
-            byte[] bytes = new AtomicFile(path).readFully();
-            JSONObject json = ProjectJson.parseObject(new String(bytes, StandardCharsets.UTF_8));
+            bytes = new AtomicFile(path).readFully();
+        }
+        try {
+            JSONObject json = ProjectJson.parseObject(bytes);
             // Work queued before the picker used Small, including any saved prefix.
             SpeechModel model = json.has("modelId")
                     ? SpeechModel.fromId(json.getString("modelId")) : SpeechModel.SMALL;
             if (model == null) throw new IOException("Transcription queue model is unknown.");
             Request request = new Request(Uri.parse(json.getString("projectUri")), json.getString("projectId"),
                     json.getString("mediaId"), json.getString("sha256"), model);
-            if (json.has("result")) request.result = json.getJSONObject("result");
-            else if (json.has("resumeAtUs") || json.has("priorText")) {
+            boolean checkpoint = json.has("resumeAtUs") || json.has("priorText");
+            if (json.has("result")) {
+                if (checkpoint) throw new IOException("Transcription queue record has both a result and a checkpoint.");
+                request.result = json.getJSONObject("result");
+                EntryAnnotations.validateTranscriptStatus(request.result, false);
+            } else if (checkpoint) {
                 request.resumeAtUs = json.getLong("resumeAtUs");
                 request.priorText = json.getString("priorText");
                 if (request.resumeAtUs <= 0 || request.priorText.length() > OfflineTranscriber.MAX_TRANSCRIPT_CHARS) {
@@ -358,7 +472,7 @@ public final class AudioTranscriptionJob extends JobService {
                     .put("modelId", request.model.id);
             if (request.result != null) record.put("result", request.result);
             else if (request.resumeAtUs > 0) record.put("resumeAtUs", request.resumeAtUs).put("priorText", request.priorText);
-            encoded = record.toString().getBytes(StandardCharsets.UTF_8);
+            encoded = ProjectJson.encode(record.toString());
         } catch (JSONException invalid) { throw new IOException("Transcription queue record could not be created.", invalid); }
         if (encoded.length > MAX_RECORD_BYTES) throw new IOException("Transcription queue record exceeds its size limit.");
         AtomicFile atomic = new AtomicFile(path);
@@ -395,6 +509,12 @@ public final class AudioTranscriptionJob extends JobService {
             this.mediaId = mediaId;
             this.sha256 = sha256;
             this.model = model;
+        }
+
+        void checkInputSpace(Context app, long bytes) throws IOException {
+            if (app.getCacheDir().getUsableSpace() < bytes)
+                throw new IOException("The recording needs more temporary space for transcription.");
+            if (model == SpeechModel.SMALL) SpeechModels.checkSmallSpace(app, bytes);
         }
 
         private boolean sameIdentity(Request other) {

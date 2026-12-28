@@ -39,7 +39,6 @@ public final class WatchReceiverService extends Service {
     private static final int NOTIFICATION_ID = 1005;
     private static final String ADDRESS = "watchAddress";
     private static final String STOP = "com.fieldnote.app.WATCH_RECEIVER_STOP";
-    private static final String INTERNAL = "com.fieldnote.app.INTERNAL";
     private static final String OFF = "Watch capture is off.";
     private static final String STARTING = "Starting watch capture…";
     private static final String READY = "Ready to receive recordings from your watch.";
@@ -56,8 +55,9 @@ public final class WatchReceiverService extends Service {
         }
         if (!listening) updateStatus(context, STARTING);
         try {
-            context.startForegroundService(new Intent(context, WatchReceiverService.class)
-                    .putExtra(ADDRESS, address));
+            Intent intent = new Intent(context, WatchReceiverService.class).putExtra(ADDRESS, address);
+            if (context.startForegroundService(intent) == null)
+                throw new IllegalStateException("The watch receiver service is unavailable.");
         } catch (SecurityException | IllegalStateException error) {
             updateStatus(context, "Android could not start watch capture. Check Nearby Devices permission.");
             throw error;
@@ -146,7 +146,7 @@ public final class WatchReceiverService extends Service {
 
     private static void updateStatus(Context context, String text) {
         status = text;
-        context.sendBroadcast(new Intent(ACTION_STATUS_CHANGED).setPackage(context.getPackageName()), INTERNAL);
+        CaptureUpdates.broadcast(context, new Intent(ACTION_STATUS_CHANGED));
     }
 
     private void fail(String message) {
@@ -261,7 +261,7 @@ public final class WatchReceiverService extends Service {
                 updateStatus(WatchReceiverService.this, message);
                 if (Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                         == PackageManager.PERMISSION_GRANTED) {
-                    getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(message));
+                    CaptureUpdates.post(WatchReceiverService.this, NOTIFICATION_ID, () -> notification(message));
                 }
             });
         }

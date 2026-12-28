@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import android.app.job.JobScheduler;
 import android.app.job.JobInfo;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Handler;
@@ -30,6 +31,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -43,6 +45,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Byte fixtures exercise durable queuing; native recorder acceptance lives separately. */
 @RunWith(AndroidJUnit4.class)
@@ -125,6 +128,169 @@ public final class ProjectQueueInstrumentedTest {
         }
     }
 
+    private class IsolatedQueueContext extends ContextWrapper {
+        final AtomicInteger schedulerQueries = new AtomicInteger();
+
+        IsolatedQueueContext() { super(context); }
+        @Override public Context getApplicationContext() { return this; }
+        @Override public File getFilesDir() { return fixtureRoot; }
+        @Override public File getCacheDir() { return fixtureRoot; }
+        @Override public Object getSystemService(String name) {
+            if (!Context.JOB_SCHEDULER_SERVICE.equals(name)) return super.getSystemService(name);
+            schedulerQueries.incrementAndGet();
+            return null;
+        }
+    }
+
+    @Test public void startupAvoidsEmptySaveJobsAndStillRecoversAPendingCapture() throws Exception {
+        IsolatedQueueContext isolated = new IsolatedQueueContext();
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+        ProjectPublisher.kick(isolated);
+        awaitCondition("an empty startup scan finishes", 10_000, () -> !ProjectPublisher.snapshot().running);
+        assertEquals("Empty startup does not consume an Android job", 0, isolated.schedulerQueries.get());
+        assertEquals("", ProjectPublisher.snapshot().error);
+        ProjectStore local = new ProjectStore(isolated);
+        Uri project = createWorkingProject("Startup recovery");
+        File original = local.newPendingFile("photo");
+        Files.write(original.toPath(), "queued original".getBytes(StandardCharsets.UTF_8));
+        TestDocumentsProvider.monitorReads(local.children(project).get("index.json").uri, 1);
+        assertThrows(IOException.class, () -> local.saveCapture(project, "entry", "photo", original, 100, 100,
+                new JSONObject(), "complete"));
+        ProjectPublisher.kick(isolated);
+        awaitCondition("the startup worker recovers an old capture", 10_000, () -> !ProjectPublisher.snapshot().running);
+        assertTrue("A nonempty queue requests system recovery", isolated.schedulerQueries.get() > 0);
+        assertFalse(original.exists());
+        assertEquals(1, local.readProject(project).getJSONArray("entries").length());
+        assertEquals(0, local.pendingCount());
+    }
+
+    @Test public void retryWithNoRecoverableWorkDoesNotStartAJobOrReportASchedulerError() throws Exception {
+        IsolatedQueueContext isolated = new IsolatedQueueContext();
+        ProjectPublisher.retry(isolated);
+        awaitCondition("the explicit queue check completes", 10_000, () -> !ProjectPublisher.snapshot().running);
+        assertEquals(0, isolated.schedulerQueries.get());
+        assertEquals("", ProjectPublisher.snapshot().error);
+        assertEquals(0, ProjectPublisher.snapshot().pendingCount);
+        File incomplete = new ProjectStore(isolated).newPendingFile("photo");
+        ProjectPublisher.retry(isolated);
+        awaitCondition("the explicit retry leaves unfinished originals alone", 10_000, () -> !ProjectPublisher.snapshot().running);
+        assertEquals(0, isolated.schedulerQueries.get());
+        assertTrue(incomplete.exists());
+        assertEquals(1, ProjectPublisher.snapshot().unfinishedCount);
+    }
+
+    @Test public void startupLeavesUnfinishedCapturesVisibleWithoutSchedulingRetries() throws Exception {
+        IsolatedQueueContext isolated = new IsolatedQueueContext();
+        ProjectStore local = new ProjectStore(isolated);
+        Uri project = createWorkingProject("Incomplete capture");
+        File original = local.newPendingFile("audio");
+        local.beginCapture(project, "entry", "audio", original, 100, new JSONObject());
+        try {
+            for (int pass = 0; pass < 2; pass++) {
+                ProjectPublisher.kick(isolated);
+                awaitCondition("the pending scan finishes", 10_000, () -> !ProjectPublisher.snapshot().running);
+                assertEquals(1, ProjectPublisher.snapshot().unfinishedCount);
+                assertEquals(0, ProjectPublisher.snapshot().finalizedCount);
+                assertEquals("", ProjectPublisher.snapshot().error);
+                assertEquals(0, isolated.schedulerQueries.get());
+                assertTrue(original.exists());
+            }
+        } finally { local.abandonCapture(original, "Fixture complete"); }
+    }
+
+    @Test public void startupReportsAnUnreadableJournalEvenWithNoFinalizedCaptures() throws Exception {
+        IsolatedQueueContext isolated = new IsolatedQueueContext();
+        File original = new ProjectStore(isolated).newPendingFile("audio");
+        File journal = new File(original.getPath() + ".json");
+        Files.write(journal.toPath(), "{".getBytes(StandardCharsets.UTF_8));
+        ProjectPublisher.kick(isolated);
+        awaitCondition("the unreadable item is reported", 10_000, () -> !ProjectPublisher.snapshot().running);
+        assertTrue(original.exists());
+        assertTrue(journal.exists());
+        assertEquals(1, ProjectPublisher.snapshot().unfinishedCount);
+        assertFalse(ProjectPublisher.snapshot().error.isEmpty());
+    }
+
+    @Test public void unreadableStartupQueueRetainsAnErrorAndRequestsRecovery() throws Exception {
+        IsolatedQueueContext isolated = new IsolatedQueueContext();
+        assertTrue(new File(fixtureRoot, "pending-captures").createNewFile());
+        ProjectPublisher.kick(isolated);
+        awaitCondition("the failed scan finishes", 10_000, () -> !ProjectPublisher.snapshot().running);
+        assertTrue(isolated.schedulerQueries.get() > 0);
+        assertTrue(ProjectPublisher.snapshot().error.contains("Cannot inspect pending-captures"));
+    }
+
+    private final class HeldStartupContext extends IsolatedQueueContext {
+        final CountDownLatch scanning = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+
+        @Override public File getFilesDir() {
+            scanning.countDown();
+            try {
+                if (!release.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Scan timed out");
+            } catch (InterruptedException interrupted) { throw new IllegalStateException(interrupted); }
+            return super.getFilesDir();
+        }
+    }
+
+    @Test public void reopeningDuringAnEmptyStartupScanDoesNotScheduleAJob() throws Exception {
+        HeldStartupContext isolated = new HeldStartupContext();
+        try {
+            ProjectPublisher.kick(isolated);
+            assertTrue(isolated.scanning.await(5, TimeUnit.SECONDS));
+            ProjectPublisher.kick(isolated);
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+        } finally { isolated.release.countDown(); }
+        awaitCondition("both startup requests finish", 10_000, () -> !ProjectPublisher.snapshot().running);
+        assertEquals(0, isolated.schedulerQueries.get());
+        assertEquals("", ProjectPublisher.snapshot().error);
+    }
+
+    @Test public void startupScanSupersedesOlderQueuedCounts() throws Exception {
+        IsolatedQueueContext isolated = new IsolatedQueueContext();
+        File transientPhoto = new ProjectStore(isolated).newPendingFile("photo");
+        assertTrue(transientPhoto.exists());
+        var refresh = ProjectPublisher.class.getDeclaredMethod("refreshCounts", Context.class);
+        var executor = ProjectPublisher.class.getDeclaredField("WORKER");
+        refresh.setAccessible(true);
+        executor.setAccessible(true);
+        ExecutorService worker = (ExecutorService) executor.get(null);
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+        assertTrue(new Handler(Looper.getMainLooper()).post(() -> {
+            entered.countDown();
+            try { release.await(5, TimeUnit.SECONDS); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        }));
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            refresh.invoke(null, isolated);
+            worker.submit(() -> {}).get(2, TimeUnit.SECONDS);
+            assertTrue(transientPhoto.delete());
+            ProjectPublisher.kick(isolated);
+            worker.submit(() -> {}).get(2, TimeUnit.SECONDS);
+        } finally { release.countDown(); }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+        assertFalse(ProjectPublisher.snapshot().running);
+        assertEquals(0, ProjectPublisher.snapshot().pendingCount);
+    }
+
+    @Test public void startupScanDoesNotClearANewerCaptureRequest() throws Exception {
+        Uri target = createWorkingProject("New during startup");
+        HeldStartupContext isolated = new HeldStartupContext();
+        QueuedCapture staged;
+        try {
+            ProjectPublisher.kick(isolated);
+            assertTrue(isolated.scanning.await(5, TimeUnit.SECONDS));
+            assertTrue(ProjectPublisher.snapshot().running);
+            staged = stageFixture(target, "new", "photo", 100, 100, "arrived during startup", null);
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            assertEquals("Only the real capture needs scheduling", 0, isolated.schedulerQueries.get());
+        } finally { isolated.release.countDown(); }
+        awaitOwnQueueDrained(java.util.Collections.singletonList(staged));
+        assertEquals(1, store.readProject(target).getJSONArray("entries").length());
+    }
+
     @Test public void publisherCallbacksStayResponsiveWhileCaptureJournalIsLocked() throws Exception {
         java.lang.reflect.Field field = ProjectStore.class.getDeclaredField("CAPTURE_LOCK");
         field.setAccessible(true);
@@ -199,6 +365,213 @@ public final class ProjectQueueInstrumentedTest {
         assertEquals(Instant.ofEpochMilli(end).toString(), original.getString("endedAt"));
         assertArrayEquals(audio, readUri(store.mediaUri(originalProject, original.getString("path"))));
         assertEquals(0, store.readProject(nextProject).getJSONArray("entries").length());
+    }
+
+    @Test public void olderWatchReceiptWaitsForConfirmationAcrossDisconnectAndRetry() throws Exception {
+        Uri destination = createWorkingProject("Earlier watch");
+        String clip = ownWatchClip();
+        long start = System.currentTimeMillis();
+        byte[] audio = watchFixtureAudio();
+        assertThrows(IOException.class, () -> WatchRecordingImporter.importRecording(context, clip,
+                start, start + 150, audio.length, new ByteArrayInputStream(audio, 0, audio.length / 2)));
+        File receipt = new File(context.getFilesDir(), "watch-recording-receipts/" + clip + ".json");
+        JSONObject older = new JSONObject(new String(readFile(receipt), StandardCharsets.UTF_8));
+        older.remove("projectId");
+        Files.write(receipt.toPath(), older.toString().getBytes(StandardCharsets.UTF_8));
+        File index = new File(fixtureRoot, "Earlier watch/index.json");
+        byte[] original = readFile(index);
+        String replacement = UUID.randomUUID().toString();
+        Files.write(index.toPath(), store.readProject(destination).put("id", replacement).toString().getBytes(StandardCharsets.UTF_8));
+        assertEquals(replacement, store.readProject(destination).getString("id"));
+        for (int i = 0; i < 2; i++) {
+            WatchRecordingImporter.importRecording(context, clip, start, start + 150, audio.length, new ByteArrayInputStream(audio));
+            assertTrue(store.pendingSnapshot(destination).needsConfirmation());
+            assertEquals(0, store.retryPending());
+            assertEquals(0, store.pendingEntries(destination).length());
+            assertArrayEquals(audio, readFile(watchPending(clip)));
+            assertEquals(0, store.readProject(destination).getJSONArray("entries").length());
+        }
+        Files.write(index.toPath(), original);
+        String originalId = store.readProject(destination).getString("id");
+        assertNotEquals(replacement, originalId);
+        var review = store.reviewUnsavedCaptures(destination, originalId);
+        assertEquals(1, review.older().size());
+        store.confirmOlderCapture(review.older().get(0));
+        awaitWatchPublication(clip);
+        WatchRecordingImporter.importRecording(context, clip, start, start + 150, audio.length, new ByteArrayInputStream(audio));
+        assertFalse(watchPending(clip).exists());
+        JSONArray entries = store.readProject(destination).getJSONArray("entries");
+        assertEquals(1, entries.length());
+        JSONObject item = entries.getJSONObject(0).getJSONArray("media").getJSONObject(0);
+        assertArrayEquals(audio, readUri(store.mediaUri(destination, item.getString("path"))));
+    }
+
+    @Test public void watchRetryCannotSwitchNotebooksWhenTheFolderIsReplaced() throws Exception {
+        Uri project = createWorkingProject("Watch identity");
+        String clip = ownWatchClip();
+        long start = System.currentTimeMillis();
+        byte[] audio = watchFixtureAudio();
+        assertThrows(IOException.class, () -> WatchRecordingImporter.importRecording(context, clip,
+                start, start + 150, audio.length, new ByteArrayInputStream(audio, 0, audio.length / 2)));
+        File index = new File(fixtureRoot, "Watch identity/index.json");
+        byte[] original = readFile(index);
+        String replacement = UUID.randomUUID().toString();
+        Files.write(index.toPath(), store.readProject(project).put("id", replacement).toString().getBytes(StandardCharsets.UTF_8));
+        assertEquals(replacement, store.readProject(project).getString("id"));
+        assertThrows(IOException.class, () -> WatchRecordingImporter.importRecording(context, clip,
+                start, start + 150, audio.length, new ByteArrayInputStream(audio)));
+        assertFalse(watchPending(clip).exists());
+        assertEquals(0, store.readProject(project).getJSONArray("entries").length());
+        Files.write(index.toPath(), original);
+        assertNotEquals(replacement, store.readProject(project).getString("id"));
+        WatchRecordingImporter.importRecording(context, clip, start, start + 150, audio.length, new ByteArrayInputStream(audio));
+        awaitWatchPublication(clip);
+        assertEquals(1, store.readProject(project).getJSONArray("entries").length());
+    }
+
+    @Test public void watchRetryCannotAcknowledgeDifferentRetainedBytesOfTheSameLength() throws Exception {
+        Uri destination = createWorkingProject("Interrupted watch transfer");
+        String clipId = ownWatchClip();
+        byte[] audio = watchFixtureAudio();
+        byte[] altered = audio.clone();
+        altered[altered.length - 1] ^= 1;
+        File retained = watchPending(clipId);
+        File directory = retained.getParentFile();
+        assertTrue(directory.isDirectory() || directory.mkdirs());
+        long start = System.currentTimeMillis();
+        Files.write(retained.toPath(), altered);
+        assertThrows(IOException.class, () -> WatchRecordingImporter.importRecording(context, clipId,
+                start, start + 150, audio.length, new ByteArrayInputStream(audio)));
+        assertArrayEquals(altered, readFile(retained));
+        assertEquals(0, store.pendingEntries(destination).length());
+        assertEquals(0, store.readProject(destination).getJSONArray("entries").length());
+
+        Files.write(retained.toPath(), audio);
+        WatchRecordingImporter.importRecording(context, clipId, start, start + 150, audio.length,
+                new ByteArrayInputStream(audio));
+        awaitWatchPublication(clipId);
+        Files.write(retained.toPath(), altered);
+        assertThrows(IOException.class, () -> WatchRecordingImporter.importRecording(context, clipId,
+                start, start + 150, audio.length, new ByteArrayInputStream(audio)));
+        assertArrayEquals(altered, readFile(retained));
+        assertEquals(0, store.pendingEntries(destination).length());
+        assertEquals(1, store.readProject(destination).getJSONArray("entries").length());
+    }
+
+    private File stageWatchDuringOutage(Uri project, String clipId, long start, byte[] audio) throws Exception {
+        TestDocumentsProvider.monitorReads(store.children(project).get("index.json").uri, 100);
+        WatchRecordingImporter.importRecording(context, clipId, start, start + 150, audio.length,
+                new ByteArrayInputStream(audio));
+        awaitCondition("the offline folder keeps the watch clip queued", 10_000,
+                () -> !ProjectPublisher.snapshot().running);
+        File retained = watchPending(clipId);
+        assertArrayEquals(audio, readFile(retained));
+        assertTrue(new File(retained.getPath() + ".json").isFile());
+        return retained;
+    }
+
+    @Test public void watchRetryRestoresMissingBytesForAnUnresolvedReceipt() throws Exception {
+        Uri project = createWorkingProject("Interrupted watch publication");
+        String clipId = ownWatchClip();
+        byte[] audio = watchFixtureAudio();
+        long start = System.currentTimeMillis();
+        File retained = stageWatchDuringOutage(project, clipId, start, audio);
+        Files.delete(retained.toPath());
+        Files.move(new File(retained.getPath() + ".json").toPath(), new File(retained.getPath() + ".json.bak").toPath());
+        WatchRecordingImporter.importRecording(context, clipId, start, start + 150, audio.length,
+                new ByteArrayInputStream(audio));
+        assertArrayEquals(audio, readFile(retained));
+        TestDocumentsProvider.clearFailures();
+        ProjectPublisher.retry(context);
+        awaitWatchPublication(clipId);
+        JSONObject index = store.readProject(project);
+        assertEquals(1, index.getJSONArray("entries").length());
+        JSONObject saved = index.getJSONArray("entries").getJSONObject(0).getJSONArray("media").getJSONObject(0);
+        assertArrayEquals(audio, readUri(store.mediaUri(project, saved.getString("path"))));
+    }
+
+    @Test public void reviewingAnOlderWatchClipDoesNotWaitForAnotherTransfer() throws Exception {
+        Uri destination = createWorkingProject("Concurrent watch review");
+        String clip = ownWatchClip();
+        byte[] audio = watchFixtureAudio();
+        long start = System.currentTimeMillis();
+        File retained = stageWatchDuringOutage(destination, clip, start, audio);
+        File journal = new File(retained.getPath() + ".json");
+        JSONObject older = new JSONObject(new String(readFile(journal), StandardCharsets.UTF_8));
+        older.remove("projectId");
+        Files.write(journal.toPath(), older.toString().getBytes(StandardCharsets.UTF_8));
+        TestDocumentsProvider.clearFailures();
+        String other = ownWatchClip();
+        CountDownLatch reading = new CountDownLatch(1), release = new CountDownLatch(1);
+        InputStream delayed = new ByteArrayInputStream(audio, 0, audio.length / 2) {
+            @Override public int read(byte[] bytes, int offset, int length) {
+                reading.countDown();
+                try { assertTrue(release.await(20, TimeUnit.SECONDS)); }
+                catch (InterruptedException stopped) { throw new AssertionError(stopped); }
+                return super.read(bytes, offset, length);
+            }
+        };
+        var transfer = captures.submit(() -> assertThrows(IOException.class, () ->
+                WatchRecordingImporter.importRecording(context, other, start + 200, start + 350, audio.length, delayed)));
+        try {
+            assertTrue(reading.await(5, TimeUnit.SECONDS));
+            var review = captures.submit(() -> store.reviewUnsavedCaptures(destination, store.knownProjectId(destination)));
+            var ready = review.get(5, TimeUnit.SECONDS);
+            assertEquals(1, ready.older().size());
+            assertFalse(transfer.isDone());
+            assertArrayEquals(audio, readFile(retained));
+        } finally {
+            release.countDown();
+            transfer.get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test public void anOlderWatchSaveStillHasToMatchItsOriginalReceipt() throws Exception {
+        Uri destination = createWorkingProject("Old watch receipt");
+        String clip = ownWatchClip();
+        byte[] audio = watchFixtureAudio();
+        File retained = stageWatchDuringOutage(destination, clip, System.currentTimeMillis(), audio);
+        File journal = new File(retained.getPath() + ".json");
+        File receipt = new File(context.getFilesDir(), "watch-recording-receipts/" + clip + ".json");
+        for (File file : new File[]{receipt, journal}) {
+            JSONObject old = new JSONObject(new String(readFile(file), StandardCharsets.UTF_8));
+            old.remove("projectId");
+            old.remove("receivedBytes");
+            old.remove("receivedSha256");
+            Files.write(file.toPath(), old.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        byte[] changed = audio.clone();
+        changed[changed.length - 1] ^= 1;
+        Files.write(retained.toPath(), changed);
+        TestDocumentsProvider.clearFailures();
+        String id = store.knownProjectId(destination);
+        var invalid = store.reviewUnsavedCaptures(destination, id);
+        assertTrue(invalid.older().isEmpty());
+        assertEquals(1, invalid.unavailable());
+        assertArrayEquals(changed, readFile(retained));
+        Files.write(retained.toPath(), audio);
+        var ready = store.reviewUnsavedCaptures(destination, id);
+        assertEquals(1, ready.older().size());
+        store.confirmOlderCapture(ready.older().get(0));
+        awaitWatchPublication(clip);
+        assertEquals(1, store.readProject(destination).getJSONArray("entries").length());
+    }
+
+    @Test public void delayedWatchPublicationRejectsChangedBytesBeforeIndexing() throws Exception {
+        Uri project = createWorkingProject("Watch copy verification");
+        String clipId = ownWatchClip();
+        byte[] audio = watchFixtureAudio();
+        File retained = stageWatchDuringOutage(project, clipId, System.currentTimeMillis(), audio);
+        byte[] changed = audio.clone();
+        changed[changed.length - 1] ^= 1;
+        Files.write(retained.toPath(), changed);
+        TestDocumentsProvider.clearFailures();
+        assertThrows(IOException.class, store::retryPending);
+        assertArrayEquals(changed, readFile(retained));
+        assertEquals(0, store.readProject(project).getJSONArray("entries").length());
+        Files.write(retained.toPath(), audio);
+        assertEquals(1, store.retryPending());
+        assertEquals(1, store.readProject(project).getJSONArray("entries").length());
     }
 
     @Test public void watchRecordingRequiresASelectedProjectAndFinalizedAudio() throws Exception {

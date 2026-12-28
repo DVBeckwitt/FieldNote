@@ -24,6 +24,7 @@ import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaRecorder;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -68,6 +69,7 @@ public final class InlineCamera {
     public static final int PREVIEW_ID = 0x00f20001;
     public static final int STATUS_ID = 0x00f20002;
     public static final int STOP_VIDEO_ID = 0x00f20003;
+    private static final int MAX_FRAME_BYTES = 4 * 1024 * 1024;
 
     private final Context context;
     private final FrameLayout container;
@@ -158,16 +160,20 @@ public final class InlineCamera {
 
     public boolean isBusy() { return busy; }
     public boolean isRecording() { return recording; }
-    public void takePhoto(Uri projectUri, String entryId) { begin(projectUri, entryId, false); }
-    public void startVideo(Uri projectUri, String entryId) { begin(projectUri, entryId, true); }
+    public void takePhoto(Uri projectUri, String entryId) { begin(projectUri, entryId, false, store.knownProjectId(projectUri)); }
+    public void startVideo(Uri projectUri, String entryId) { begin(projectUri, entryId, true, store.knownProjectId(projectUri)); }
 
-    private void begin(Uri projectUri, String entryId, boolean video) {
+    void begin(Uri projectUri, String entryId, boolean video, String projectId) {
+        begin(projectUri, entryId, video, projectId, true);
+    }
+
+    void begin(Uri projectUri, String entryId, boolean video, String projectId, boolean metadataAllowed) {
         if (closed || busy) return;
         if (projectUri == null || context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             listener.onError("Choose a project and allow camera access first.");
             return;
         }
-        Job job = new Job(projectUri, entryId, video);
+        Job job = new Job(projectUri, entryId, video, projectId);
         current = job;
         busy = true;
         recording = false;
@@ -177,11 +183,18 @@ public final class InlineCamera {
         container.setVisibility(View.VISIBLE);
         if (orientation.canDetectOrientation()) orientation.enable();
         listener.onStateChanged(true, false);
+        schedule(job, 15_000, () -> {
+            if (valid(job) && !job.captureIssued && !job.recording) fail(job, "Camera did not become ready. Try again.");
+        });
         io.execute(() -> {
             try {
+                if (!valid(job)) return;
+                job.metadata = MetadataCollector.snapshot(context, metadataAllowed && job.metadataEnabled);
+                put(job.metadata, "timeSource", "capture_request_wall_clock");
+                if (!valid(job)) return;
                 job.file = store.newPendingFile(video ? "video" : "photo");
                 store.beginCapture(job.project, job.entryId, video ? "video" : "photo", job.file,
-                        job.startedAt, job.metadata);
+                        job.startedAt, job.metadata, job.projectId);
                 job.storageReady = true;
                 if (!valid(job) || !cameraHandler.post(() -> open(job))) {
                     store.abandonCapture(job.file, "Camera closed before preparation completed.");
@@ -191,9 +204,10 @@ public final class InlineCamera {
                     finish(job, false, "Could not prepare capture storage. " + message(error));
             }
         });
-        cameraHandler.postDelayed(() -> {
-            if (valid(job) && !job.captureIssued && !job.recording) fail(job, "Camera did not become ready. Try again.");
-        }, 15_000);
+    }
+
+    private void schedule(Job job, long delayMs, Runnable action) {
+        cameraHandler.postAtTime(action, job, SystemClock.uptimeMillis() + delayMs);
     }
 
     /** Ends video normally. It is also safe while preparation is still in progress. */
@@ -255,12 +269,16 @@ public final class InlineCamera {
             CameraManager manager = context.getSystemService(CameraManager.class);
             String[] ids = manager.getCameraIdList();
             if (ids.length == 0) throw new IllegalStateException("No camera is available.");
-            job.cameraId = ids[0];
             for (String id : ids) {
-                Integer facing = manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING);
-                if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) { job.cameraId = id; break; }
+                CameraCharacteristics details = manager.getCameraCharacteristics(id);
+                Integer facing = details.get(CameraCharacteristics.LENS_FACING);
+                boolean rear = facing != null && facing == CameraCharacteristics.LENS_FACING_BACK;
+                if (job.characteristics == null || rear) {
+                    job.cameraId = id;
+                    job.characteristics = details;
+                }
+                if (rear) break;
             }
-            job.characteristics = manager.getCameraCharacteristics(job.cameraId);
             Integer angle = job.characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
             job.sensorOrientation = angle == null ? 0 : angle;
             Integer facing = job.characteristics.get(CameraCharacteristics.LENS_FACING);
@@ -321,8 +339,10 @@ public final class InlineCamera {
                 try (Image image = source.acquireNextImage()) {
                     if (image == null) return;
                     ByteBuffer buffer = image.getPlanes()[0].getBuffer();
-                    job.jpeg = new byte[buffer.remaining()];
-                    buffer.get(job.jpeg);
+                    if (!buffer.hasRemaining()) throw new IOException("Camera returned an empty photo.");
+                    byte[] jpeg = new byte[buffer.remaining()];
+                    buffer.get(jpeg);
+                    job.jpeg = jpeg;
                     put(job.metadata, "imageTimestampNanos", image.getTimestamp());
                     savePhoto(job);
                 } catch (Exception error) { fail(job, "Could not read photo. " + message(error)); }
@@ -341,7 +361,7 @@ public final class InlineCamera {
                                 if (!valid(job) || job.scheduled) return;
                                 job.scheduled = true;
                                 // Give continuous AF/AE a few preview frames before the automatic shutter.
-                                cameraHandler.postDelayed(() -> capturePhoto(job), 450);
+                                schedule(job, 450, () -> capturePhoto(job));
                             }
                         }, cameraHandler);
                     } catch (Exception error) { fail(job, "Could not start photo preview. " + message(error)); }
@@ -396,36 +416,43 @@ public final class InlineCamera {
                     savePhoto(job);
                 }
                 @Override public void onCaptureFailed(CameraCaptureSession session, CaptureRequest request, CaptureFailure failure) {
-                    if (!job.finished) fail(job, "Photo capture failed (" + failure.getReason() + ").");
+                    if (job.finished) return;
+                    String reason = "Photo capture failed (" + failure.getReason() + ").";
+                    if (!failure.wasImageCaptured()) { fail(job, reason); return; }
+                    put(job.metadata, "captureResultStatus", reason);
+                    job.resultReceived = true;
+                    savePhoto(job);
                 }
             }, cameraHandler);
-            cameraHandler.postDelayed(() -> {
+            schedule(job, 8_000, () -> {
                 if (current != job || job.finished) return;
                 if (job.jpeg != null) {
                     put(job.metadata, "captureResultStatus", "unavailable_after_timeout");
                     job.resultReceived = true;
                     savePhoto(job);
                 } else fail(job, "Camera did not return a photo. Try again.");
-            }, 8_000);
+            });
         } catch (Exception error) { fail(job, "Could not take photo. " + message(error)); }
     }
 
     private void savePhoto(Job job) {
         if (job.finished || !job.resultReceived || job.jpeg == null) return;
         job.finished = true;
-        closeCamera();
+        byte[] jpeg = job.jpeg;
+        job.jpeg = null;
+        closeCamera(job);
         ui(job, () -> { status.setText("Saving photo…"); container.setVisibility(View.GONE); });
         io.execute(() -> {
             try {
                 try (FileOutputStream output = new FileOutputStream(job.file)) {
-                    output.write(job.jpeg);
+                    output.write(jpeg);
                     output.getFD().sync();
                 }
                 store.stageCapture(job.project, job.entryId, "photo", job.file, job.startedAt, job.startedAt,
                         job.metadata, "complete");
                 finish(job, true, null);
             } catch (Exception error) {
-                finish(job, false, "Photo could not be saved locally. Its original is retained for retry. " + message(error));
+                finish(job, false, "Photo save failed. Check Review unsaved captures in Project storage. " + message(error));
             }
         });
     }
@@ -502,10 +529,14 @@ public final class InlineCamera {
         @Override public void run() {
             Job job = current;
             if (closed || job == null || !job.recording) return;
-            long seconds = Math.max(0, SystemClock.elapsedRealtime() - job.startedElapsed) / 1000;
-            status.setText(String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60)
-                    + (job.separateAudio ? " · linked audio" : job.embeddedAudio ? " · mic audio" : " · silent"));
-            main.postDelayed(this, 500);
+            long elapsed = Math.max(0, SystemClock.elapsedRealtime() - job.startedElapsed);
+            long seconds = elapsed / 1000;
+            if (job.displayedSecond != seconds) {
+                job.displayedSecond = seconds;
+                status.setText(String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60)
+                        + (job.separateAudio ? " · linked audio" : job.embeddedAudio ? " · mic audio" : " · silent"));
+            }
+            main.postDelayed(this, 1000 - elapsed % 1000);
         }
     };
 
@@ -533,7 +564,7 @@ public final class InlineCamera {
             return;
         }
         job.finished = true;
-        closeCamera();
+        closeCamera(job);
         ui(job, () -> { stop.setEnabled(false); status.setText("Saving video…"); listener.onStateChanged(true, false); });
         io.execute(() -> {
             try {
@@ -549,14 +580,14 @@ public final class InlineCamera {
                         job.metadata, interrupted ? "interrupted" : "complete");
                 finish(job, true, null);
             } catch (Exception failure) {
-                finish(job, false, "Video could not be saved locally. Its original is retained for retry. " + message(failure));
+                finish(job, false, "Video save failed. Check Review unsaved captures in Project storage. " + message(failure));
             }
         });
     }
 
     private void release(Job job) {
         if (job == null || current != job) return;
-        if (job != null && current == job && !job.finished) {
+        if (!job.finished) {
             if (job.recording) { finalizeVideo(job, true); return; }
             if (job.jpeg != null) {
                 job.resultReceived = true;
@@ -565,7 +596,7 @@ public final class InlineCamera {
                 return;
             }
             fail(job, "Capture interrupted before completion.");
-        } else closeCamera();
+        } else closeCamera(job);
     }
 
     private void fail(Job job, String reason) {
@@ -585,7 +616,7 @@ public final class InlineCamera {
         job.cancelled = true;
         job.recording = false;
         recording = false;
-        closeCamera();
+        closeCamera(job);
         io.execute(() -> {
             if (job.file != null) {
                 try { store.abandonCapture(job.file, reason); }
@@ -597,6 +628,7 @@ public final class InlineCamera {
 
     private void finish(Job job, boolean saved, String error) {
         // Only capture/staging completes a Job. Later ZIP publication never touches camera state.
+        if (!saved) store.releaseStoppedCapture(job.file);
         main.post(() -> {
             if (current != job) return;
             current = null;
@@ -632,7 +664,7 @@ public final class InlineCamera {
         if (shutdownRequested && pendingOpens == 0) thread.quitSafely();
     }
 
-    private static long validateVideo(File file) throws IOException {
+    static long validateVideo(File file) throws IOException {
         MediaExtractor extractor = new MediaExtractor();
         try {
             extractor.setDataSource(file.getAbsolutePath());
@@ -643,7 +675,9 @@ public final class InlineCamera {
                 long duration = format.containsKey(MediaFormat.KEY_DURATION) ? format.getLong(MediaFormat.KEY_DURATION) : 0;
                 if (duration <= 0) throw new IOException("The video track has no positive duration.");
                 extractor.selectTrack(i);
-                if (extractor.getSampleTime() < 0 || extractor.readSampleData(ByteBuffer.allocate(4 * 1024 * 1024), 0) <= 0)
+                long expectedBytes = Build.VERSION.SDK_INT >= 28 ? extractor.getSampleSize()
+                        : format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE) ? format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) : -1;
+                if (extractor.getSampleTime() < 0 || !readVideoFrame(extractor, expectedBytes))
                     throw new IOException("The video track contains no readable encoded frame.");
                 return Math.max(1, duration / 1000);
             }
@@ -653,7 +687,21 @@ public final class InlineCamera {
         } finally { extractor.release(); }
     }
 
-    private void closeCamera() {
+    static boolean readVideoFrame(MediaExtractor extractor, long expectedBytes) {
+        if (expectedBytes > 0 && expectedBytes < MAX_FRAME_BYTES) {
+            try {
+                if (extractor.readSampleData(ByteBuffer.allocate((int) expectedBytes), 0) > 0) return true;
+            } catch (IllegalArgumentException | IllegalStateException ignored) {
+                // A vendor size hint may be too small. Reading doesn't advance the sample.
+            }
+        }
+        return extractor.readSampleData(ByteBuffer.allocate(MAX_FRAME_BYTES), 0) > 0;
+    }
+
+    private void closeCamera(Job job) {
+        cameraHandler.removeCallbacksAndMessages(job);
+        job.surfaceTexture = null;
+        job.characteristics = null;
         closeSession();
         if (recorder != null) {
             try { recorder.reset(); } catch (RuntimeException ignored) { }
@@ -753,10 +801,12 @@ public final class InlineCamera {
 
     private final class Job {
         final Uri project;
+        final String projectId;
         final String entryId;
         final boolean video;
         final boolean separateAudio;
-        final JSONObject metadata;
+        final boolean metadataEnabled;
+        JSONObject metadata;
         volatile File file;
         volatile boolean cancelled, finished, recording, storageReady, videoStarted, cancelBeforeVideoStart;
         boolean opening, openCallbackPending, scheduled, captureIssued, resultReceived, embeddedAudio, front;
@@ -765,15 +815,15 @@ public final class InlineCamera {
         CameraCharacteristics characteristics;
         Size captureSize, previewSize;
         int sensorOrientation, orientation;
-        long startedAt = System.currentTimeMillis(), startedElapsed;
+        long startedAt = System.currentTimeMillis(), startedElapsed, displayedSecond = -1;
         byte[] jpeg;
-        Job(Uri project, String entryId, boolean video) {
+        Job(Uri project, String entryId, boolean video, String projectId) {
             this.project = project;
+            this.projectId = projectId;
             this.entryId = entryId == null || entryId.isEmpty() ? UUID.randomUUID().toString() : entryId;
             this.video = video;
             separateAudio = RecordingService.isBusy();
-            metadata = MetadataCollector.snapshot(context);
-            put(metadata, "timeSource", "capture_request_wall_clock");
+            metadataEnabled = MetadataCollector.enabled(context);
         }
     }
 

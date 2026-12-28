@@ -20,6 +20,36 @@ public final class NoteEntriesInstrumentedTest {
     private static final String MIDDLE = "2026-11-05T11:00:00Z";
     private static final String LATE = "2026-11-05T12:00:00Z";
 
+    @Test public void groupedPendingMediaKeepTheirIndividualDocumentLimits() throws Exception {
+        JSONArray pending = new JSONArray();
+        JSONObject first = media("photo", "photo", EARLY);
+        JSONObject second = media("video", "video", MIDDLE);
+        for (JSONObject item : new JSONObject[]{first, second}) {
+            JSONArray values = new JSONArray();
+            for (int i = 0; i < ProjectJson.MAX_TOKENS / 2; i++) values.put(1);
+            item.put("metadata", new JSONObject().put("values", values));
+            ProjectJson.validateStructure(item.toString());
+        }
+        pending.put(entry("group", EARLY, first, second).put("_pending", true));
+        List<JSONObject> visible = NoteEntries.snapshot(null, pending, false);
+        assertEquals(1, visible.size());
+        JSONArray items = visible.get(0).getJSONArray("media");
+        assertEquals(2, items.length());
+        assertEquals("photo", items.getJSONObject(0).getString("id"));
+        assertEquals("video", items.getJSONObject(1).getString("id"));
+        assertTrue(visible.get(0).getBoolean("_pending"));
+        items.getJSONObject(0).getJSONObject("metadata").getJSONArray("values").put(0, 0);
+        assertEquals(1, first.getJSONObject("metadata").getJSONArray("values").getInt(0));
+
+        JSONObject saved = entry("group", EARLY, media("audio", "audio", EARLY));
+        JSONObject index = new JSONObject().put("entries", new JSONArray().put(saved));
+        pending.put(entry("group", LATE, second, media("photo-2", "photo", LATE)));
+        visible = NoteEntries.snapshot(index, pending, false);
+        assertEquals(1, visible.size());
+        assertEquals(4, visible.get(0).getJSONArray("media").length());
+        assertEquals(1, saved.getJSONArray("media").length());
+    }
+
     @Test public void pendingMediaMergePreservesSourcesAndCommittedFields() throws Exception {
         JSONObject untouched = entry("untouched", EARLY);
         JSONObject originalAudio = media("audio-1", "audio", EARLY).put("path", "original.m4a");
@@ -86,6 +116,77 @@ public final class NoteEntriesInstrumentedTest {
         assertEquals("Files shows only the committed media", 1, byId(savedFiles, "first-tie").getJSONArray("media").length());
         assertFalse(byId(savedFiles, "first-tie").has("_pending"));
         assertTrue(NoteEntries.snapshot(null, null, false).isEmpty());
+    }
+
+    @Test public void automaticLabelsNeverCutAnEmojiInHalfAndHonorEveryLineEnding() throws Exception {
+        JSONObject note = entry("fallback", EARLY);
+        String first = new String(new char[119]).replace('\0', 'x');
+        note.put("text", first + "🧪 sample\nA second line");
+        assertEquals(first + "…", NoteEntries.entryLabel(note));
+        assertTrue(NoteEntries.matchesNote(note, "🧪 second", "", false));
+        for (String newline : new String[]{"\n", "\r", "\r\n", "\u000B", "\f", "\u0085", "\u2028", "\u2029"}) {
+            note.put("text", "  First" + newline + "Second");
+            assertEquals("First", NoteEntries.entryLabel(note));
+        }
+        note.put("text", " \t " + first.substring(1) + "🧪\nNext");
+        assertEquals(first.substring(1) + "🧪", NoteEntries.entryLabel(note));
+        note.put("text", " " + first + "    \n\t");
+        assertEquals(first, NoteEntries.entryLabel(note));
+        note.put("text", first.substring(2) + "👩‍🔬 sample");
+        assertEquals(first.substring(2) + "…", NoteEntries.entryLabel(note));
+        note.put("text", first + "e\u0301 sample");
+        assertEquals(first + "…", NoteEntries.entryLabel(note));
+        String longPrefix = new String(new char[509]).replace('\0', 'x');
+        note.put("text", longPrefix + "👩‍🔬 sample");
+        assertEquals(longPrefix + "…", NoteEntries.preview(note));
+    }
+
+    @Test public void searchDeduplicatesPastedTermsAndPreservesUnicodeAndTranscriptMatches() throws Exception {
+        JSONObject audio = media("audio", "audio", EARLY).put("transcript",
+                new JSONObject().put("status", "complete").put("text", "A red FOX"));
+        JSONObject note = entry("fox", EARLY, audio).put("text", "Δείγμα ΟΣ İSTANBUL 🧪");
+        String query = "  Fox FOX\tfox  ΟΣ   ος  ";
+        assertArrayEquals(new String[]{"fox", "ος"}, NoteEntries.searchWords(query));
+        assertTrue(NoteEntries.matchesNote(note, query + "i\u0307stanbul 🧪", "", false));
+        assertFalse(NoteEntries.matchesNote(note, query + " missing", "", false));
+        assertFalse(NoteEntries.matchesNote(note, "οσ", "", false));
+        assertFalse(NoteEntries.matchesNote(note, "istanbul", "", false));
+        StringBuilder repeated = new StringBuilder();
+        for (int i = 0; i < 25_000; i++) repeated.append("fox ");
+        assertArrayEquals(new String[]{"fox"}, NoteEntries.searchWords(repeated.toString()));
+        assertTrue(NoteEntries.matchesNote(note, repeated.toString(), "", false));
+    }
+
+    @Test public void continuingASearchKeepsEarlierMixedCaseHitsAndAllowsCorrections() throws Exception {
+        JSONObject audio = media("sound", "audio", EARLY).put("transcript",
+                new JSONObject().put("status", "complete").put("text", "REFLECTED in the red reflector"));
+        JSONObject note = entry("site", EARLY, audio).put("title", "Site").put("text", "İ LANDSCAPE on open land");
+        NoteEntries.SearchText cache = new NoteEntries.SearchText();
+        for (String query : new String[]{"land", "lands", "landscape", "landscapes", "landscapes2",
+                "land", "open", "i\u0307 land", "reflect", "reflected", "reflection", "red", "red land", "reflected landscape"}) {
+            assertEquals(query, NoteEntries.matchesNote(note, query, "", false),
+                    NoteEntries.matchesNote(note, NoteEntries.searchWords(query), "", false, cache));
+        }
+        audio.getJSONObject("transcript").put("status", "pending");
+        assertFalse(NoteEntries.matchesNote(note, new String[]{"red"}, "", false, cache));
+        note.put("text", "Red outline");
+        assertTrue(NoteEntries.matchesNote(note, new String[]{"red"}, "", false, cache));
+        assertFalse(NoteEntries.matchesNote(note, new String[]{"land"}, "", false, cache));
+    }
+
+    @Test public void warmingCaseConversionsCannotReuseOffsetsFromDifferentStrings() throws Exception {
+        String block = new String(new char[600]).replace('\0', 'a');
+        JSONObject audio = media("sound", "audio", EARLY).put("transcript",
+                new JSONObject().put("status", "complete").put("text", "WATERSHED " + block + " water"));
+        JSONObject note = entry("map", EARLY, audio).put("title", "Map")
+                .put("text", "İSTANBUL RIVERBANK " + block + " river");
+        NoteEntries.SearchText cache = new NoteEntries.SearchText();
+        assertTrue(NoteEntries.matchesNote(note, new String[]{"river"}, "", false, cache));
+        cache.prepare(Arrays.asList(note));
+        for (String query : new String[]{"riverbank", "i\u0307stanbul riverbank", "water", "watershed", "rivers", "bank shed", "aa🧪"}) {
+            assertEquals(query, NoteEntries.matchesNote(note, query, "", false),
+                    NoteEntries.matchesNote(note, NoteEntries.searchWords(query), "", false, cache));
+        }
     }
 
     @Test public void labelsAndFiltersKeepTitleTextTagsAndAudioMarkerRules() throws Exception {

@@ -10,6 +10,7 @@ public final class WatchTransfer {
     public static final UUID SERVICE_ID = UUID.fromString("fe6e7385-a424-43ae-9517-2f53f66fcf19");
     public static final String SERVICE_NAME = "Fieldnote Voice";
     public static final long MAX_BYTES = 128L * 1024 * 1024;
+    private static final long MAX_DURATION_MS = 24L * 60 * 60 * 1000;
     private static final int VERSION_MAGIC = 0x464E5731; // FNW1
 
     private WatchTransfer() {}
@@ -34,10 +35,14 @@ public final class WatchTransfer {
         return header;
     }
 
-    private static void validate(Header header) throws IOException {
-        if (header.id() == null || header.startedAtMillis() <= 0 || header.endedAtMillis() < header.startedAtMillis()
-                || header.byteCount() <= 0 || header.byteCount() > MAX_BYTES) {
-            throw new IOException("Invalid Fieldnote voice recording header.");
+    public static void validate(Header header) throws IOException {
+        if (header.id() == null) throw new IOException("The watch recording ID is invalid.");
+        if (header.startedAtMillis() <= 0 || header.endedAtMillis() <= header.startedAtMillis()
+                || header.endedAtMillis() - header.startedAtMillis() > MAX_DURATION_MS) {
+            throw new IOException("The watch recording has invalid capture times.");
+        }
+        if (header.byteCount() < 8 || header.byteCount() > MAX_BYTES) {
+            throw new IOException("The watch recording exceeds the supported size or is empty.");
         }
     }
 

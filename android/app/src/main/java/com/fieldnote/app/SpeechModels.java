@@ -20,6 +20,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
@@ -41,19 +42,27 @@ final class SpeechModels {
     };
     private static final long SPACE_RESERVE = 16L * 1024 * 1024;
     private static final AtomicBoolean CLEANUP_STARTED = new AtomicBoolean();
+    private static final Object SELECTION = new Object();
 
     private SpeechModels() {}
 
+    static SpeechModel preferred(Context context) {
+        return SpeechModel.fromId(preferences(context).getString(PREFERENCE, SpeechModel.SMALL.id));
+    }
+
     static SpeechModel selected(Context context) {
-        SpeechModel saved = SpeechModel.fromId(preferences(context).getString(PREFERENCE, SpeechModel.SMALL.id));
+        SpeechModel saved = preferred(context);
         return saved != null && isReady(context, saved) && isSupported(context, saved)
+                && !AudioTranscriptionJob.awaitingRecovery(context, saved)
                 && !isQuarantined(context, saved) ? saved : SpeechModel.SMALL;
     }
 
     static void select(Context context, SpeechModel model) {
-        if (!isReady(context, model)) throw new IllegalStateException("Install the speech model first.");
         if (!isSupported(context, model)) throw new IllegalStateException("This phone cannot run that model.");
-        preferences(context).edit().putString(PREFERENCE, model.id).remove(QUARANTINED_PREFIX + model.id).apply();
+        synchronized (SELECTION) {
+            if (!isReady(context, model)) throw new IllegalStateException("Install the speech model first.");
+            preferences(context).edit().putString(PREFERENCE, model.id).remove(QUARANTINED_PREFIX + model.id).apply();
+        }
     }
 
     static boolean isSupported(Context context, SpeechModel model) {
@@ -80,7 +89,37 @@ final class SpeechModels {
     }
 
     static boolean isReady(Context context, SpeechModel model) {
-        return model == SpeechModel.SMALL || Files.isDirectory(installedPath(context, model));
+        return model == SpeechModel.SMALL || Files.isDirectory(installedPath(context, model), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    static boolean hasSmallCache(Context context) {
+        return Files.isDirectory(installedPath(context, SpeechModel.SMALL), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    static void stageSmallCacheCleanup(Context context) throws IOException {
+        if (!hasSmallCache(context)) throw new IOException("The Small cache is already clear.");
+        Files.move(installedPath(context, SpeechModel.SMALL), stagingPath(context, SpeechModel.SMALL),
+                StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    static void checkSmallSpace(Context context, long inputBytes) throws InsufficientSpace {
+        if (!hasSmallCache(context) && context.getNoBackupFilesDir().getUsableSpace() - inputBytes
+                < SpeechModel.SMALL.installedBytes + SPACE_RESERVE) throw new InsufficientSpace();
+    }
+
+    static void stageRemoval(Context context, SpeechModel model) throws IOException {
+        if (model == SpeechModel.SMALL) throw new IOException("Small is bundled with Fieldnote.");
+        synchronized (SELECTION) {
+            if (model == preferred(context)) {
+                throw new IOException("Select a different model before removing this one.");
+            }
+            if (!isReady(context, model)) throw new IOException("This model is no longer installed.");
+            Files.move(installedPath(context, model), stagingPath(context, model), StandardCopyOption.ATOMIC_MOVE);
+        }
+    }
+
+    static void clearStaging(Context context, SpeechModel model) throws IOException {
+        deleteStaging(stagingPath(context, model));
     }
 
     static void clearInterruptedInstalls(Context context) {
@@ -89,7 +128,7 @@ final class SpeechModels {
         new Thread(() -> {
             for (SpeechModel model : SpeechModel.values()) {
                 synchronized (model) {
-                    try { deleteStaging(stagingPath(app, model)); }
+                    try { clearStaging(app, model); }
                     catch (IOException ignored) { /* A subsequent install can retry cleanup. */ }
                 }
             }
@@ -99,7 +138,7 @@ final class SpeechModels {
     static File directory(Context context, SpeechModel model) throws IOException {
         synchronized (model) {
             Path installed = installedPath(context, model);
-            if (Files.isDirectory(installed)) return installed.toFile();
+            if (Files.isDirectory(installed, LinkOption.NOFOLLOW_LINKS)) return installed.toFile();
             if (model != SpeechModel.SMALL) throw new IOException("The selected speech model is unavailable.");
             stage(context, model, target -> copyAssets(context.getAssets(), BUNDLED_ASSET, target));
             return installed.toFile();
@@ -117,7 +156,7 @@ final class SpeechModels {
             if (isReady(context, model)) return;
             try {
                 stage(context, model, target -> copyModelFolder(context, model, tree, target, progress));
-            } catch (ModelInstallException | InterruptedIOException expected) {
+            } catch (ModelInstallException | InsufficientSpace | InterruptedIOException expected) {
                 throw expected;
             } catch (IOException | RuntimeException failure) {
                 throw new IOException("Could not install the speech model. Check that the folder is accessible and the phone has enough free storage.", failure);
@@ -137,10 +176,10 @@ final class SpeechModels {
     private static void stage(Context context, SpeechModel model, StagedCopy copy) throws IOException {
         Path installed = installedPath(context, model);
         Path staging = stagingPath(context, model);
-        // An install interrupted by process death leaves only this private staging directory.
+        // Both interrupted installs and removals leave only this private staging directory.
         deleteStaging(staging);
         if (installed.getParent().toFile().getUsableSpace() < model.installedBytes + SPACE_RESERVE) {
-            throw new ModelInstallException("Free enough phone storage for the installed model and try again.");
+            throw new InsufficientSpace();
         }
         Files.createDirectory(staging);
         try {
@@ -270,7 +309,7 @@ final class SpeechModels {
     }
 
     private static void deleteStaging(Path directory) throws IOException {
-        if (!Files.exists(directory)) return;
+        if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) return;
         Files.walkFileTree(directory, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 Files.delete(file);
@@ -291,6 +330,10 @@ final class SpeechModels {
 
     private interface StagedCopy { void into(Path target) throws IOException; }
     private record ModelDocument(String id, boolean directory) {}
+
+    static final class InsufficientSpace extends IOException {
+        InsufficientSpace() { super("Free enough phone storage for the installed model and try again."); }
+    }
 
     private static final class ModelInstallException extends IOException {
         ModelInstallException(String message) { super(message); }

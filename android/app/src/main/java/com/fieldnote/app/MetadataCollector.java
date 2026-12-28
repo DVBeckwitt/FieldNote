@@ -65,7 +65,7 @@ public final class MetadataCollector {
     private static final List<Sensor> INVENTORY = new ArrayList<>();
     private static boolean inventoryKnown;
     private static boolean sensorsRegistered;
-    private static boolean locationRegistered;
+    private static final List<String> REGISTERED_PROVIDERS = new ArrayList<>();
     private static Location latestLocation;
     private static String sensorProblem;
     private static String locationProblem;
@@ -85,7 +85,8 @@ public final class MetadataCollector {
                     thread.start();
                     handler = new Handler(thread.getLooper());
                 }
-                handler.post(MetadataCollector::reconfigure);
+                boolean refreshProviders = owner instanceof Activity;
+                handler.post(() -> reconfigure(refreshProviders));
             }
         } catch (RuntimeException ignored) {
             // Capture must remain usable if a sensor service cannot be started.
@@ -97,13 +98,12 @@ public final class MetadataCollector {
         if (owner == null) return;
         try {
             synchronized (LOCK) {
-                OWNERS.remove(owner);
-                if (handler != null) handler.post(MetadataCollector::reconfigure);
+                if (OWNERS.remove(owner) != null && handler != null) handler.post(() -> reconfigure(false));
             }
         } catch (RuntimeException ignored) { }
     }
 
-    private static boolean enabled(Context context) {
+    static boolean enabled(Context context) {
         try {
             return context != null && context.getSharedPreferences("fieldnote", Context.MODE_PRIVATE)
                     .getBoolean("metadata_enabled", true);
@@ -114,7 +114,7 @@ public final class MetadataCollector {
 
     // All listener registration happens on the collector thread. Never wait for
     // a new reading on a recorder or camera thread.
-    private static void reconfigure() {
+    private static void reconfigure(boolean refreshProviders) {
         final Context app;
         final boolean hasOwners;
         final boolean hasVisibleActivity;
@@ -129,6 +129,7 @@ public final class MetadataCollector {
         }
         if (app == null) return;
         final boolean collect = hasOwners && enabled(app);
+        if (!collect && !sensorsRegistered && REGISTERED_PROVIDERS.isEmpty()) return;
         try {
             if (sensorManager == null) sensorManager = (SensorManager) app.getSystemService(Context.SENSOR_SERVICE);
             if (sensorManager != null && !inventoryKnown) {
@@ -158,26 +159,31 @@ public final class MetadataCollector {
         }
 
         try {
+            boolean wantLocation = collect && hasVisibleActivity && hasLocationPermission(app);
+            if (!wantLocation && REGISTERED_PROVIDERS.isEmpty()) return;
             if (locationManager == null) locationManager = (LocationManager) app.getSystemService(Context.LOCATION_SERVICE);
             if (locationManager == null) return;
+            List<String> providers = wantLocation ? locationManager.getProviders(true) : java.util.Collections.emptyList();
+            if (!refreshProviders && providers.size() == REGISTERED_PROVIDERS.size()
+                    && REGISTERED_PROVIDERS.containsAll(providers)) return;
             // Re-evaluate permission each time an Activity returns or a setting changes.
-            if (locationRegistered) {
+            if (!REGISTERED_PROVIDERS.isEmpty()) {
                 locationManager.removeUpdates(LOCATION_LISTENER);
-                locationRegistered = false;
+                REGISTERED_PROVIDERS.clear();
             }
-            if (collect && hasVisibleActivity && hasLocationPermission(app)) {
-                for (String provider : locationManager.getProviders(true)) {
+            if (wantLocation) {
+                for (String provider : providers) {
                     try {
                         locationManager.requestLocationUpdates(provider, 2_000L, 0f,
                                 LOCATION_LISTENER, handler.getLooper());
-                        locationRegistered = true;
+                        REGISTERED_PROVIDERS.add(provider);
                     } catch (SecurityException denied) {
                         synchronized (LOCK) { locationProblem = "permission_denied"; }
                     } catch (RuntimeException unsupported) {
                         synchronized (LOCK) { locationProblem = "unavailable"; }
                     }
                 }
-                if (locationRegistered) synchronized (LOCK) { locationProblem = null; }
+                if (!REGISTERED_PROVIDERS.isEmpty()) synchronized (LOCK) { locationProblem = null; }
             }
         } catch (RuntimeException problem) {
             synchronized (LOCK) { locationProblem = problem instanceof SecurityException ? "permission_denied" : "unavailable"; }
@@ -212,6 +218,10 @@ public final class MetadataCollector {
      * not synthesized. No permission dialog, network request, or wait for a fix.
      */
     public static JSONObject snapshot(Context context) {
+        return snapshot(context, true);
+    }
+
+    static JSONObject snapshot(Context context, boolean enabledAtRequest) {
         JSONObject result = new JSONObject();
         final long wallMs = System.currentTimeMillis();
         final long elapsedNanos = SystemClock.elapsedRealtimeNanos();
@@ -235,7 +245,7 @@ public final class MetadataCollector {
         try {
             Context app = context == null ? null : context.getApplicationContext();
             if (app == null) app = context;
-            if (!enabled(app)) {
+            if (!enabledAtRequest || !enabled(app)) {
                 put(result, "optionalMetadata", status(app == null ? "unavailable" : "disabled"));
                 put(result, "location", status(app == null ? "unavailable" : "disabled"));
                 put(result, "sensors", status(app == null ? "unavailable" : "disabled"));
@@ -322,7 +332,7 @@ public final class MetadataCollector {
         } catch (RuntimeException ignored) { return status("unavailable"); }
     }
 
-    private static boolean hasLocationPermission(Context app) {
+    static boolean hasLocationPermission(Context app) {
         return app.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
                 || app.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }

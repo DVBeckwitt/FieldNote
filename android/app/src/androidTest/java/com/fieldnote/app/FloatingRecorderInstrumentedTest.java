@@ -15,7 +15,6 @@ import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -26,7 +25,9 @@ import android.provider.Settings;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.EditText;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -99,12 +100,8 @@ public final class FloatingRecorderInstrumentedTest {
         priorPreferences = preferences.getAll();
         priorBookmarks = bookmarks.getAll();
         assertTrue(preferences.edit().remove("floating_text_draft").commit());
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.RECORD_AUDIO);
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.CAMERA);
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.ACCESS_COARSE_LOCATION);
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.ACCESS_FINE_LOCATION);
-        if (Build.VERSION.SDK_INT >= 33)
-            instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.POST_NOTIFICATIONS);
+        CaptureTestPermissions.grant(instrumentation, Manifest.permission.CAMERA,
+                Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION);
         String appOps = shell("appops get " + ownPackage() + " SYSTEM_ALERT_WINDOW");
         Matcher mode = Pattern.compile("(?m)^\\s*SYSTEM_ALERT_WINDOW:\\s*(allow|ignore|deny|default|foreground)\\b").matcher(appOps);
         priorOverlayMode = mode.find() ? mode.group(1) : "default";
@@ -134,7 +131,17 @@ public final class FloatingRecorderInstrumentedTest {
         if (!setupAdmitted) return;
         try {
             TestDocumentsProvider.clearFailures();
-            if (touch != null && touch.down) touch.cancel();
+            if (touch != null && touch.down) {
+                if (activeService() == null) touch.cancelAfterRemoval();
+                else touch.cancel();
+            }
+        } finally {
+            cleanUpOwnedCaptures();
+        }
+    }
+
+    private void cleanUpOwnedCaptures() throws Exception {
+        try {
             if (context != null) onMain(() -> {
                 FloatingRecorderService.hide(context);
                 if (ownedProjects.contains(RecordingService.snapshot().projectUri) && RecordingService.isBusy())
@@ -240,6 +247,152 @@ public final class FloatingRecorderInstrumentedTest {
         assertRealOriginals(index);
     }
 
+    @Test public void handleTapsAndCancelledDragsLeaveTheMicAndSavedPositionAlone() throws Exception {
+        assertTrue(preferences.edit().remove("floating_position_x").remove("floating_position_y").commit());
+        launchOverlay();
+        awaitMicHome();
+        float[] start = microphoneCenter();
+        touch = new TouchPath(R.id.floating_move_handle);
+        float nudge = ViewConfiguration.get(context).getScaledTouchSlop() / (2f * touch.density);
+        touch.press();
+        touch.move(0, -nudge);
+        touch.up(0, -nudge);
+        awaitMicHome();
+        assertEquals("A tap within touch slop cannot move the mic", start[1], microphoneCenter()[1], 1f);
+        assertFalse("Tapping the handle must not write a new position", preferences.contains("floating_position_y"));
+
+        touch = new TouchPath(R.id.floating_move_handle);
+        touch.press();
+        touch.move(0, -80);
+        await("a drag moves the overlay", 5_000, () -> microphoneCenter()[1] < start[1] - 40 * start[2]);
+        touch.cancel();
+        await("cancellation restores the old position", 5_000, () -> Math.abs(microphoneCenter()[1] - start[1]) <= 1);
+        assertFalse(preferences.contains("floating_position_y"));
+        assertFalse(RecordingService.isBusy());
+    }
+
+    @Test public void configurationChangesReleaseThePressedMoveHandle() throws Exception {
+        launchOverlay();
+        awaitMicHome();
+        touch = new TouchPath(R.id.floating_move_handle);
+        touch.press();
+        onMain(() -> {
+            FloatingRecorderService service = requireService();
+            View handle = touch.surface.findViewById(R.id.floating_move_handle);
+            assertTrue(handle.isPressed());
+            service.onConfigurationChanged(new android.content.res.Configuration(service.getResources().getConfiguration()));
+            assertFalse("A canceled pointer must release the handle", handle.isPressed());
+            assertFalse((boolean) field(service, "moving"));
+        });
+        touch.cancel();
+        awaitMicHome();
+        assertFalse(RecordingService.isBusy());
+    }
+
+    @Test public void compactMoveHandleHasItsOwnTouchTargetAboveTheMicrophone() throws Exception {
+        launchOverlay();
+        awaitMicHome();
+        onMain(() -> {
+            View surface = (View) field(requireService(), "surface");
+            View handle = surface.findViewById(R.id.floating_move_handle);
+            View mic = surface.findViewById(R.id.record_button);
+            int minimum = Math.round(48 * surface.getResources().getDisplayMetrics().density);
+            assertTrue("The handle has a 48 dp target", handle.getWidth() >= minimum && handle.getHeight() >= minimum);
+            assertTrue("All of the handle is inside the compact overlay", handle.getY() >= -1);
+            assertTrue("The handle must not intercept the top of the mic", handle.getY() + handle.getHeight() <= mic.getY() + 1);
+            assertEquals("The window should not cover the app below the microphone",
+                    surface.getHeight(), mic.getY() + mic.getHeight(), 1f);
+        });
+    }
+
+    @Test public void accessibilityCanMoveTheOverlayWithoutARecordingOrADrag() throws Exception {
+        float preciseX = .123456f;
+        assertTrue(preferences.edit().putFloat("floating_position_x", preciseX).putFloat("floating_position_y", .5f).commit());
+        launchOverlay();
+        awaitMicHome();
+        float[] start = microphoneCenter();
+        View handle = onMainValue(() -> ((View) field(requireService(), "surface")).findViewById(R.id.floating_move_handle));
+        int up = moveAction(handle, "Move up");
+        int down = moveAction(handle, "Move down");
+        assertTrue(onMainValue(() -> handle.performAccessibilityAction(up, null)));
+        await("the accessibility action repositions the microphone", 5_000, () -> microphoneCenter()[1] < start[1] - 1);
+        float[] moved = microphoneCenter();
+        assertEquals(start[0], moved[0], 1f);
+        assertFalse(RecordingService.isBusy());
+        assertTrue(preferences.getFloat("floating_position_y", 1f) < .5f);
+        assertEquals("Moving vertically preserves the saved horizontal position for other screen sizes",
+                preciseX, preferences.getFloat("floating_position_x", 0), 0f);
+        RecordingService.Snapshot started = holdAudio();
+        assertEquals("Opening the guide keeps the microphone under the same finger", moved[1], microphoneCenter()[1], 2f);
+        assertFalse("An earlier accessibility action cannot move the mic during a live hold",
+                onMainValue(() -> handle.performAccessibilityAction(down, null)));
+        assertHeldIdentity(started, false);
+        touch.move(0, -128);
+        touch.up(0, -128);
+        awaitMicHome();
+        assertHeldIdentity(started, true);
+        assertTrue(onMainValue(() -> handle.performAccessibilityAction(down, null)));
+        await("a locked mic can move", 5_000, () -> microphoneCenter()[1] > moved[1] + 1);
+        assertHeldIdentity(started, true);
+        onMain(() -> RecordingService.stop(context));
+        assertSingleEntry(awaitPublished(1, 0, 0), started.entryId, 1);
+    }
+
+    @Test public void accessibleMovementRespectsTheEdgesAndSurvivesReopening() throws Exception {
+        assertTrue(preferences.edit().putFloat("floating_position_x", 0f).putFloat("floating_position_y", 0f).commit());
+        launchOverlay();
+        awaitMicHome();
+        float[] start = microphoneCenter();
+        View handle = onMainValue(() -> ((View) field(requireService(), "surface")).findViewById(R.id.floating_move_handle));
+        assertEquals(0, findMoveAction(handle, "Move up"));
+        assertEquals(0, findMoveAction(handle, "Move left"));
+        assertFalse(onMainValue(() -> handle.performAccessibilityAction(R.id.floating_move_left, null)));
+        int travel = onMainValue(() -> (int) field(requireService(), "travelX"));
+        if (travel == 0) {
+            assertEquals(0, findMoveAction(handle, "Move right"));
+            assertFalse(onMainValue(() -> handle.performAccessibilityAction(R.id.floating_move_right, null)));
+            assertFalse(RecordingService.isBusy());
+            return;
+        }
+        int right = moveAction(handle, "Move right");
+        int step = Math.round(96 * start[2]);
+        for (int moved = 0; moved < travel; moved += step)
+            assertTrue(onMainValue(() -> handle.performAccessibilityAction(right, null)));
+        await("a horizontal action stops at the safe edge", 5_000,
+                () -> Math.abs(microphoneCenter()[0] - start[0] - travel) <= 1);
+        assertEquals(0, findMoveAction(handle, "Move right"));
+        assertFalse(onMainValue(() -> handle.performAccessibilityAction(right, null)));
+        assertEquals(1f, preferences.getFloat("floating_position_x", 0f), 0f);
+        assertEquals(start[1], microphoneCenter()[1], 1f);
+        closeOverlayFromMic();
+        launchOverlay();
+        awaitMicHome();
+        assertEquals(start[0] + travel, microphoneCenter()[0], 1f);
+        View restored = onMainValue(() -> ((View) field(requireService(), "surface")).findViewById(R.id.floating_move_handle));
+        int left = moveAction(restored, "Move left");
+        assertTrue(onMainValue(() -> restored.performAccessibilityAction(left, null)));
+        await("the reverse action moves left", 5_000, () -> microphoneCenter()[0] < start[0] + travel);
+        assertFalse(RecordingService.isBusy());
+        assertEquals(0, store.readProject(project).getJSONArray("entries").length());
+    }
+
+    private int moveAction(View handle, String label) throws Exception {
+        int id = findMoveAction(handle, label);
+        assertTrue("Floating handle has no accessibility action " + label, id != 0);
+        return id;
+    }
+
+    private int findMoveAction(View handle, String label) throws Exception {
+        return onMainValue(() -> {
+            AccessibilityNodeInfo node = handle.createAccessibilityNodeInfo();
+            try {
+                for (AccessibilityNodeInfo.AccessibilityAction action : node.getActionList())
+                    if (label.equals(action.getLabel())) return action.getId();
+                return 0;
+            } finally { node.recycle(); }
+        });
+    }
+
     @Test public void draggingFloatingHandleMovesIdleMicAndRestoresPositionAfterReopening() throws Exception {
         launchOverlay();
         float[] original = microphoneCenter();
@@ -336,7 +489,7 @@ public final class FloatingRecorderInstrumentedTest {
         touch.move(90, 90);
         await("the close gesture ends the overlay and its held narration", 25_000,
                 () -> activeService() == null && !RecordingService.isBusy());
-        touch.cancel();
+        touch.cancelAfterRemoval();
         JSONObject index = awaitPublished(1, 0, 1);
         assertSingleEntry(index, started.entryId, 2);
         assertRealOriginals(index);
@@ -385,7 +538,7 @@ public final class FloatingRecorderInstrumentedTest {
         touch.move(90, 90);
         await("down-right closes this overlay independently of the other project's audio", 15_000,
                 () -> activeService() == null);
-        touch.cancel();
+        touch.cancelAfterRemoval();
         assertHeldIdentity(started, true);
         assertFalse(FloatingRecorderService.isShowing());
         assertEquals("The unrelated overlay project stays empty", 0, store.readProject(overlayProject).getJSONArray("entries").length());
@@ -495,6 +648,280 @@ public final class FloatingRecorderInstrumentedTest {
         assertRealOriginals(index);
     }
 
+    @Test public void anOlderOverLimitDraftCanBeShortenedWithoutLosingTheOriginal() throws Exception {
+        String original = new String(new char[100_001]).replace('\0', 'x');
+        String draft = new JSONObject().put("project", project.toString()).put("projectId", store.knownProjectId(project))
+                .put("entry", "long-draft").put("text", original).put("revision", UUID.randomUUID()).toString();
+        assertTrue(preferences.edit().putString("floating_text_draft", draft).commit());
+        launchOverlay();
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            EditText body = dialog.findViewById(R.id.note_text_input);
+            assertTrue(original.contentEquals(body.getText()));
+            body.getText().append('y');
+            assertTrue(original.contentEquals(body.getText()));
+            body.getText().replace(0, body.length(), "Corrected");
+            body.getText().replace(0, body.length(), original);
+            assertEquals("Corrected", body.getText().toString());
+        });
+        assertEquals("Corrected", new JSONObject(preferences.getString("floating_text_draft", "{}")).getString("text"));
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        await("the shortened draft saves", 10_000, () -> onMainValue(() -> field(requireService(), "textDialog") == null));
+        assertEquals("Corrected", store.readProject(project).getJSONArray("entries").getJSONObject(0).getString("text"));
+    }
+
+    @Test public void typingAndRevisingLongFloatingNotesKeepsTheExactRecoveryText() throws Exception {
+        launchOverlay();
+        enterFloatingDraft("Initial note", false);
+        boolean benchmark = "true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteBenchmark"));
+        StringBuilder expected = new StringBuilder();
+        String sample = "Readings at 3 °C\n\"West\" \\ path / β\t🧪\n";
+        for (int size : new int[]{8192, 100_000}) {
+            expected.setLength(0);
+            while (expected.length() + sample.length() <= size - 9) expected.append(sample);
+            while (expected.length() < size - 9) expected.append('x');
+            JSONArray timings = new JSONArray();
+            onMain(() -> {
+                AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+                EditText body = dialog.findViewById(R.id.note_text_input);
+                body.setText(expected);
+                for (int i = 0; i < 9; i++) {
+                    char next = "\"/<\\\n\tβQR".charAt(i);
+                    expected.append(next);
+                    long start = SystemClock.elapsedRealtimeNanos();
+                    body.getText().append(next);
+                    long elapsed = SystemClock.elapsedRealtimeNanos() - start;
+                    if (i >= 2) timings.put(elapsed);
+                    JSONObject stored = new JSONObject(preferences.getString("floating_text_draft", "{}"));
+                    assertEquals(expected.toString(), stored.getString("text"));
+                }
+                assertEquals(size, body.length());
+                body.getText().replace(5, 11, "🧪\\/");
+                expected.replace(5, 11, "🧪\\/");
+                body.getText().append('!');
+                expected.append('!');
+                assertEquals(expected.toString(), new JSONObject(preferences.getString("floating_text_draft", "{}")).getString("text"));
+            });
+            if (benchmark) {
+                android.os.Bundle result = new android.os.Bundle();
+                result.putString("overlayTyping" + size + "Ns", timings.toString());
+                instrumentation.sendStatus(0, result);
+            }
+        }
+        onMain(() -> FloatingRecorderService.hide(context));
+        await("the note closes without discarding the draft", 10_000, () -> activeService() == null);
+        launchOverlay();
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            EditText body = dialog.findViewById(R.id.note_text_input);
+            assertEquals(expected.toString(), body.getText().toString());
+            assertTrue(dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+        });
+        await("Cancel finishes discarding the restored draft", 5_000,
+                () -> onMainValue(() -> field(requireService(), "textDialog") == null));
+        assertFalse(preferences.contains("floating_text_draft"));
+    }
+
+    @Test public void anUnreadableDraftPreferenceDoesNotLoseNewTextWhenHidingTheOverlay() throws Exception {
+        assertTrue(preferences.edit().putBoolean("floating_text_draft", true).commit());
+        launchOverlay();
+        enterFloatingDraft("Keep this observation", false);
+        onMain(() -> FloatingRecorderService.hide(context));
+        await("the note closes", 10_000, () -> activeService() == null);
+        launchOverlay();
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            assertNotNull("The floating note must reopen", dialog);
+            EditText body = dialog.findViewById(R.id.note_text_input);
+            assertEquals("Keep this observation", body.getText().toString());
+            assertTrue(dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+        });
+        await("Cancel discards the new draft", 5_000, () -> !preferences.contains("floating_text_draft:" + project));
+        assertTrue(preferences.getBoolean("floating_text_draft", false));
+    }
+
+    @Test public void anOldOverlayCannotOverwriteANewerSaveOfTheSameDraft() throws Exception {
+        launchOverlay();
+        long initial = store.readProject(project).getLong("revision");
+        try (var blocked = new PausedEdits()) {
+            enterFloatingDraft("First reading", true);
+            onMain(() -> FloatingRecorderService.hide(context));
+            await("old overlay closes with its save pending", 10_000, () -> activeService() == null);
+            launchOverlay();
+            onMain(() -> {
+                AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+                EditText body = dialog.findViewById(R.id.note_text_input);
+                assertEquals("First reading", body.getText().toString());
+                body.setText("Corrected reading");
+                assertTrue(dialog.findViewById(R.id.note_save).performClick());
+            });
+            assertEquals(initial, store.readProject(project).getLong("revision"));
+        }
+        await("new editor confirms its save", 10_000, () -> onMainValue(() -> field(requireService(), "textDialog") == null));
+        assertEquals(initial + 2, store.readProject(project).getLong("revision"));
+        JSONArray entries = store.readProject(project).getJSONArray("entries");
+        assertEquals(1, entries.length());
+        assertEquals("Corrected reading", entries.getJSONObject(0).getString("text"));
+        assertFalse(preferences.contains("floating_text_draft"));
+    }
+
+    @Test public void savingInAnotherProjectDoesNotDiscardAHiddenFloatingDraft() throws Exception {
+        launchOverlay();
+        String first = "Unfinished text in A";
+        enterFloatingDraft(first, false);
+        onMain(() -> FloatingRecorderService.hide(context));
+        await("Hide retains the draft without saving it", 10_000, () -> activeService() == null);
+        assertEquals(0, store.readProject(project).getJSONArray("entries").length());
+        Uri second = createProject("Second floating project");
+        String other = "Finished text in B";
+        launchOverlay();
+        enterFloatingDraft(other, true);
+        await("only B is saved", 10_000, () -> store.readProject(second).getJSONArray("entries").length() == 1
+                && onMainValue(() -> field(requireService(), "textDialog") == null));
+        assertEquals(other, store.readProject(second).getJSONArray("entries").getJSONObject(0).getString("text"));
+        onMain(() -> assertTrue(FloatingRecorderService.show(context, project, store.knownProjectId(project))));
+        await("restore the first overlay destination", 5_000, () -> onMainValue(() -> project.equals(field(requireService(), "project"))));
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            assertNotNull("The other notebook's save cannot erase this draft", dialog);
+            assertEquals(first, ((EditText) dialog.findViewById(R.id.note_text_input)).getText().toString());
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        await("A receives the recovered draft", 10_000, () -> store.readProject(project).getJSONArray("entries").length() == 1);
+        assertEquals(first, store.readProject(project).getJSONArray("entries").getJSONObject(0).getString("text"));
+        assertEquals(1, store.readProject(second).getJSONArray("entries").length());
+        assertFalse(RecordingService.isBusy());
+    }
+
+    private void enterFloatingDraft(String text, boolean submit) throws Exception {
+        awaitMicHome();
+        onMain(() -> {
+            FloatingRecorderService service = requireService();
+            assertNull(field(service, "textDialog"));
+            View mic = (View) field(service, "microphone");
+            assertTrue(mic.performAccessibilityAction(R.id.mic_text_action, null));
+        });
+        await("a standalone text editor opens", 5_000, () -> onMainValue(() -> field(requireService(), "textDialog") != null));
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            ((EditText) dialog.findViewById(R.id.note_text_input)).setText(text);
+            if (submit) assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+    }
+
+    @Test public void legacyFloatingDraftRequiresConfirmationAndNeverOverwritesAMatchingEntry() throws Exception {
+        String id = "prior-entry";
+        store.editEntry(project, id, null, "Another notebook", null, null, true, store.knownProjectId(project));
+        JSONObject replacement = store.readProject(project).put("id", UUID.randomUUID().toString());
+        byte[] bytes = replacement.toString().getBytes(StandardCharsets.UTF_8);
+        File folder = new File(fixtureRoot, "Floating native capture");
+        File index = new File(folder, "index.json");
+        Files.write(index.toPath(), bytes);
+        Files.write(new File(folder, "index.pending.json").toPath(), bytes);
+        assertEquals(replacement.getString("id"), store.readProject(project).getString("id"));
+        String value = "A legacy draft";
+        JSONObject draft = new JSONObject().put("project", project.toString()).put("entry", id).put("text", value);
+        assertTrue(preferences.edit().putString("floating_text_draft", draft.toString()).commit());
+        launchOverlay();
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            assertEquals(value, ((EditText) dialog.findViewById(R.id.note_text_input)).getText().toString());
+            dialog.findViewById(R.id.note_save).performClick();
+        });
+        await("the action finishes", 10_000, () -> onMainValue(() -> !(Boolean) field(requireService(), "textSaving")));
+        assertArrayEquals("Opening an older draft cannot authorize this project", bytes, Files.readAllBytes(index.toPath()));
+        assertFalse(new JSONObject(preferences.getString("floating_text_draft", "{}")).has("projectId"));
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            android.widget.CheckBox choice = dialog.findViewById(R.id.confirm_draft_copy);
+            assertFalse(choice.isChecked());
+            assertTrue(choice.getText().toString().contains("Floating native capture"));
+            View save = dialog.findViewById(R.id.note_save);
+            assertFalse(save.isEnabled());
+            assertTrue(choice.isShown() && choice.isClickable() && choice.isEnabled());
+            choice.performClick();
+            assertTrue(choice.isChecked());
+            assertTrue(save.isEnabled());
+            assertTrue(save.performClick());
+        });
+        await("the explicit copy is a separate entry", 10_000, () -> store.readProject(project).getJSONArray("entries").length() == 2);
+        JSONArray entries = store.readProject(project).getJSONArray("entries");
+        assertEquals("Another notebook", entries.getJSONObject(0).getString("text"));
+        assertEquals(value, entries.getJSONObject(1).getString("text"));
+        assertNotEquals(id, entries.getJSONObject(1).getString("id"));
+    }
+
+    @Test public void restoredFloatingDraftCannotCrossProjectIdentities() throws Exception {
+        JSONObject index = store.readProject(project);
+        File file = new File(fixtureRoot, "Floating native capture/index.json");
+        byte[] original = Files.readAllBytes(file.toPath());
+        String draft = new JSONObject().put("project", project.toString()).put("projectId", index.getString("id"))
+                .put("entry", "test-draft").put("text", "Initial readings").put("revision", UUID.randomUUID()).toString();
+        assertTrue(preferences.edit().putString("floating_text_draft", draft).commit());
+        byte[] replacement = index.put("id", UUID.randomUUID().toString()).toString().getBytes(StandardCharsets.UTF_8);
+        Files.write(file.toPath(), replacement);
+        launchOverlay();
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            assertNotNull(dialog);
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        await("the attempted floating save completes", 10_000, () -> onMainValue(() -> !(Boolean) field(requireService(), "textSaving")));
+        assertArrayEquals(replacement, Files.readAllBytes(file.toPath()));
+        assertEquals("Initial readings", new JSONObject(preferences.getString("floating_text_draft", "{}")).getString("text"));
+        Files.write(file.toPath(), original);
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        await("the restored project receives the floating draft", 10_000,
+                () -> store.readProject(project).getJSONArray("entries").length() == 1);
+        assertEquals("Initial readings", store.readProject(project).getJSONArray("entries").getJSONObject(0).getString("text"));
+    }
+
+    @Test public void linkedTextKeepsTheHeldRecordersProjectWhenItsFolderIsReplaced() throws Exception {
+        launchOverlay();
+        RecordingService.Snapshot started = holdAudio();
+        File file = new File(fixtureRoot, "Floating native capture/index.json");
+        byte[] original = Files.readAllBytes(file.toPath());
+        JSONObject index = new JSONObject(new String(original, StandardCharsets.UTF_8));
+        String projectId = index.getString("id");
+        assertEquals(projectId, started.projectId);
+        String note = "Observation during a folder replacement";
+        try {
+            index.put("id", UUID.randomUUID().toString());
+            Files.write(file.toPath(), index.toString().getBytes(StandardCharsets.UTF_8));
+            assertNotEquals(projectId, store.readProject(project).getString("id"));
+            touch.move(0, 128);
+            await("the text editor opens for the held narration", 10_000,
+                    () -> onMainValue(() -> field(requireService(), "textDialog") != null));
+            touch.up(0, 128);
+            onMain(() -> {
+                AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+                ((EditText) dialog.findViewById(R.id.note_text_input)).setText(note);
+            });
+            await("the floating editor retains the exact draft", 10_000, () ->
+                    note.equals(new JSONObject(preferences.getString("floating_text_draft", "{}")).optString("text")));
+            JSONObject draft = new JSONObject(preferences.getString("floating_text_draft", "{}"));
+            assertEquals(started.entryId, draft.getString("entry"));
+            assertEquals(projectId, draft.getString("projectId"));
+            assertEquals(0, store.readProject(project).getJSONArray("entries").length());
+        } finally {
+            Files.write(file.toPath(), original);
+            store.readProject(project);
+        }
+        onMain(() -> {
+            AlertDialog dialog = (AlertDialog) field(requireService(), "textDialog");
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        JSONObject saved = awaitPublished(1, 0, 0);
+        assertSingleEntry(saved, started.entryId, 1);
+        assertEquals(note, saved.getJSONArray("entries").getJSONObject(0).getString("text"));
+    }
+
     @Test public void downwardTextSubmissionLinksTextAndStopsItsAudio() throws Exception {
         launchOverlay();
         RecordingService.Snapshot started = holdAudio();
@@ -539,10 +966,7 @@ public final class FloatingRecorderInstrumentedTest {
         onMain(() -> FloatingRecorderService.hide(context));
         await("Hide finishes the overlay and its unlocked audio", 25_000,
                 () -> activeService() == null && !RecordingService.isBusy());
-        // Hide must finish capture before the finger is lifted. Window removal
-        // cancels only that target; system gesture monitors still own this injected
-        // device's down state, so terminate the original pointer sequence explicitly.
-        touch.cancel();
+        touch.cancelAfterRemoval();
         await("Hide releases the actual Camera2 worker", 15_000,
                 () -> !cameraThread.isAlive() && onMainValue(() -> !camera.isBusy()));
         JSONObject index = awaitPublished(1, 0, 1);
@@ -683,11 +1107,10 @@ public final class FloatingRecorderInstrumentedTest {
             assertTrue("Approaching the close target must keep the overlay open", FloatingRecorderService.isShowing());
             saveScreenshot("beta23-floating-close-guide.png");
             touch.move(90, 90);
-            touch.cancel();
         } else touch.quickSoutheastSwipe();
         await("southeast close finishes the overlay and its recording", 25_000,
                 () -> activeService() == null && !RecordingService.isBusy());
-        touch.cancel();
+        touch.cancelAfterRemoval();
         assertFalse(FloatingRecorderService.isShowing());
     }
 
@@ -838,6 +1261,7 @@ public final class FloatingRecorderInstrumentedTest {
     }
 
     private final class TouchPath {
+        final View surface;
         final float x, y, density;
         final long began;
         boolean down;
@@ -847,8 +1271,8 @@ public final class FloatingRecorderInstrumentedTest {
         float secondX, secondY;
         TouchPath() throws Exception { this(R.id.record_button); }
         TouchPath(int viewId) throws Exception {
+            surface = onMainValue(() -> (View) field(requireService(), "surface"));
             float[] position = onMainValue(() -> {
-                View surface = (View) field(requireService(), "surface");
                 View mic = surface.findViewById(viewId);
                 assertNotNull("The requested overlay touch target exists", mic);
                 int[] location = new int[2];
@@ -868,6 +1292,15 @@ public final class FloatingRecorderInstrumentedTest {
             if (secondDown) sendPair(MotionEvent.ACTION_CANCEL);
             else send(MotionEvent.ACTION_CANCEL, lastX, lastY);
             down = secondDown = false;
+        }
+        void cancelAfterRemoval() throws Exception {
+            await("the touch target was removed", 5_000, () -> onMainValue(() -> !surface.isAttachedToWindow()));
+            if (!down) return;
+            assertFalse(secondDown);
+            // Terminate the stream for system gesture monitors. On Android 8 there
+            // is no longer a target window to acknowledge a synchronous cancel.
+            send(MotionEvent.ACTION_CANCEL, lastX, lastY, false);
+            down = false;
         }
         void addSecond() {
             addSecondAt(lastX + 12, lastY);

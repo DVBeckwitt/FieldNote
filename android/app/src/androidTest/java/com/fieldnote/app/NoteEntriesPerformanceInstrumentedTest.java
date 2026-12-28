@@ -26,6 +26,33 @@ public final class NoteEntriesPerformanceInstrumentedTest {
     private static final long BASE_TIME = Instant.parse("2026-11-05T10:00:00Z").toEpochMilli();
     private static volatile int resultSink;
 
+    @Test public void multiWordTranscriptSearchWorksWithNoSpaceForAnotherCachedField() throws Exception {
+        boolean benchmark = "true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteBenchmark"));
+        String[] words = new String[benchmark ? 64 : 12];
+        StringBuilder transcript = new StringBuilder();
+        for (int i = 0; i < words.length; i++) {
+            words[i] = "station-" + i + ".";
+            transcript.append("STATION-").append(i).append(". ");
+        }
+        while (transcript.length() < (benchmark ? 100_000 : 4_000)) transcript.append("RIVER DEPTH OBSERVATION. ");
+        JSONObject audio = new JSONObject().put("kind", "audio").put("transcript",
+                new JSONObject().put("status", "complete").put("text", transcript.toString()));
+        JSONObject entry = new JSONObject().put("title", "Log").put("media", new JSONArray().put(audio));
+        NoteEntries.SearchText cache = new NoteEntries.SearchText(0);
+        cache.prepare(Collections.singletonList(entry));
+        assertTrue(NoteEntries.matchesNote(entry, words, "", false, cache));
+        if (benchmark) {
+            Bundle result = new Bundle();
+            result.putString("uncachedSearchNs", measure(() -> {
+                assertTrue(NoteEntries.matchesNote(entry, words, "", false, cache));
+                return words.length;
+            }).toString());
+            InstrumentationRegistry.getInstrumentation().sendStatus(0, result);
+        }
+        words[words.length - 1] = "unavailable";
+        assertFalse(NoteEntries.matchesNote(entry, words, "", false, cache));
+    }
+
     @Test public void largeNotebookKeepsOrderReferencesAndSearchResults() throws Exception {
         boolean benchmark = "true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteBenchmark"));
         for (int count : new int[]{100, 1000}) {
@@ -57,6 +84,98 @@ public final class NoteEntriesPerformanceInstrumentedTest {
                 InstrumentationRegistry.getInstrumentation().sendStatus(0, report);
             }
         }
+    }
+
+    @Test public void projectTimesMatchPlatformParsingAndRejection() {
+        Random random = new Random(31747);
+        for (int i = 0; i < 2500; i++) {
+            long seconds = random.nextLong() % 60_000_000_000L;
+            Instant expected = Instant.ofEpochSecond(seconds, (i % 2 == 0 ? 0 : random.nextInt(1000)) * 1_000_000L);
+            String stamp = expected.toString();
+            assertEquals(stamp, expected, ProjectTime.parse(stamp));
+        }
+        for (String stamp : new String[]{
+                "0000-01-01T00:00:00Z", "9999-12-31T23:59:59.999Z", "1900-02-29T23:59:59Z",
+                "2000-02-29T00:00:00.001Z", "1969-12-31T23:59:59.999Z", "2000-02-28T24:00:00Z",
+                "2016-12-31T23:59:60Z", "2023-04-31T13:01:02Z", "2023-11-07T12:61:30.123Z",
+                "2020-05-25T10:12:34.000Z", "2020-05-25T10:12:34.123456789Z",
+                "2007-12-03T10:15:30+01:00", "2007-12-03t10:15:30z", "2024-04-05T10:15:30.01Z",
+                "+10000-01-01T00:00:00Z", "-0001-01-01T00:00:00Z", "", "not-a-time"}) {
+            assertPlatformTime(stamp);
+        }
+        for (String base : new String[]{"2024-02-29T23:45:56Z", "2024-02-29T23:45:56.007Z"}) {
+            for (int i = 0; i < base.length(); i++) {
+                for (char c : "019X +:.,٢".toCharArray())
+                    assertPlatformTime(base.substring(0, i) + c + base.substring(i + 1));
+            }
+        }
+    }
+
+    private static void assertPlatformTime(String stamp) {
+        Instant expected;
+        try { expected = Instant.parse(stamp); }
+        catch (java.time.DateTimeException invalid) {
+            assertThrows(stamp, java.time.DateTimeException.class, () -> ProjectTime.parse(stamp));
+            return;
+        }
+        assertEquals(stamp, expected, ProjectTime.parse(stamp));
+    }
+
+    @Test public void queuedCapturesReuseTextButKeepEveryMutableFieldIndependent() throws Exception {
+        boolean benchmark = "true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteBenchmark"));
+        int count = benchmark ? 1000 : 20;
+        JSONObject project = fixture(count);
+        JSONArray entries = project.getJSONArray("entries");
+        JSONObject source = entries.getJSONObject(count - 1);
+        StringBuilder text = new StringBuilder();
+        while (text.length() < (benchmark ? 100_000 : 2048)) text.append("Δ station / \"sample\" 🏔\n");
+        String body = text.substring(0, text.lastIndexOf("\n"));
+        source.put("text", body);
+        JSONArray nested = new JSONArray().put(new JSONObject().put("notes", body))
+                .put(JSONObject.NULL).put(new JSONArray().put(true).put(7.25));
+        source.put("futureDetails", nested);
+        JSONArray staged = new JSONArray();
+        for (int i = 0; i < (benchmark ? 128 : 6); i++) {
+            JSONObject original = entries.getJSONObject(count - 1 - i);
+            if (i > 0 && i < 32) original.put("text", body.substring(0, body.indexOf("\n", body.length() / 4)));
+            JSONObject incoming = new JSONObject().put("id", "queued-" + i).put("kind", "audio")
+                    .put("startedAt", original.getString("createdAt"))
+                    .put("markers", new JSONArray().put(new JSONObject().put("label", "Depth " + i)));
+            staged.put(new JSONObject().put("id", original.getString("id")).put("media", new JSONArray().put(incoming)));
+        }
+        JSONArray single = new JSONArray().put(staged.getJSONObject(0));
+        if (benchmark) {
+            Bundle times = new Bundle();
+            times.putString("savedOnlyNs", measure(() -> checksum(NoteEntries.snapshot(project, null, true))).toString());
+            times.putString("oneQueuedNs", measure(() -> checksum(NoteEntries.snapshot(project, single, true))).toString());
+            times.putString("manyQueuedNs", measure(() -> checksum(NoteEntries.snapshot(project, staged, true))).toString());
+            InstrumentationRegistry.getInstrumentation().sendStatus(0, times);
+        }
+        List<JSONObject> shown = NoteEntries.snapshot(project, staged, true);
+        assertEquals(count, shown.size());
+        int merged = 0;
+        JSONObject target = null;
+        for (JSONObject row : shown) {
+            if (row.optBoolean("_pending")) merged++;
+            if (row.getString("id").equals(source.getString("id"))) target = row;
+        }
+        assertEquals(staged.length(), merged);
+        assertNotNull(target);
+        JSONArray media = target.getJSONArray("media");
+        assertEquals(source.getJSONArray("media").length() + 1, media.length());
+        JSONObject queued = media.getJSONObject(media.length() - 1);
+        assertEquals("queued-0", queued.getString("id"));
+        queued.getJSONArray("markers").getJSONObject(0).put("label", "changed");
+        assertEquals("Depth 0", staged.getJSONObject(0).getJSONArray("media").getJSONObject(0)
+                .getJSONArray("markers").getJSONObject(0).getString("label"));
+        JSONArray details = target.getJSONArray("futureDetails");
+        assertTrue(details.isNull(1));
+        assertEquals(7.25, details.getJSONArray(2).getDouble(1), 0);
+        details.getJSONObject(0).put("notes", "changed");
+        details.getJSONArray(2).put(false);
+        assertEquals(body, nested.getJSONObject(0).getString("notes"));
+        assertEquals(2, nested.getJSONArray(2).length());
+        assertTrue("A capture should not allocate another long immutable string", body == target.getString("text"));
     }
 
     @Test public void equalCaptureTimesKeepStableOrderInBothDirections() throws Exception {

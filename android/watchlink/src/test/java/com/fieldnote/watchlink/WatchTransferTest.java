@@ -54,6 +54,26 @@ public class WatchTransferTest {
         assertThrows(IOException.class, () -> WatchTransfer.readResult(stream(new byte[]{2})));
     }
 
+    @Test public void senderAndReceiverRejectClipsThePhoneCannotAccept() throws IOException {
+        long day = 24L * 60 * 60 * 1000;
+        for (WatchTransfer.Header invalid : new WatchTransfer.Header[] {
+                new WatchTransfer.Header(id, 100, 100, 8),
+                new WatchTransfer.Header(id, 100, 101 + day, 8),
+                new WatchTransfer.Header(id, 100, 200, 7)
+        }) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            DataOutputStream output = new DataOutputStream(bytes);
+            assertThrows(IOException.class, () -> WatchTransfer.writeHeader(output, invalid));
+            assertEquals(0, bytes.size());
+            WatchTransfer.writeHeader(output, new WatchTransfer.Header(id, 100, 100 + day, WatchTransfer.MAX_BYTES));
+            byte[] header = bytes.toByteArray();
+            assertEquals(WatchTransfer.MAX_BYTES, WatchTransfer.readHeader(stream(header)).byteCount());
+            java.nio.ByteBuffer.wrap(header, header.length - 16, 16)
+                    .putLong(invalid.endedAtMillis()).putLong(invalid.byteCount());
+            assertThrows(IOException.class, () -> WatchTransfer.readHeader(stream(header)));
+        }
+    }
+
     private DataInputStream stream(byte[] bytes) {
         return new DataInputStream(new ByteArrayInputStream(bytes));
     }

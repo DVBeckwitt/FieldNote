@@ -2,7 +2,6 @@ package com.fieldnote.app;
 
 import static org.junit.Assert.*;
 
-import android.Manifest;
 import android.app.Instrumentation;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -102,9 +101,7 @@ public final class DirectWidgetInstrumentedTest {
         assertTrue(preferences.edit().remove("floating_text_draft").commit());
         // Missing RECORD_AUDIO is verified outside instrumentation by the cold-widget
         // acceptance check in docs/VALIDATION.md; instrumentation can override AppOps.
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.RECORD_AUDIO);
-        if (Build.VERSION.SDK_INT >= 33)
-            instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.POST_NOTIFICATIONS);
+        CaptureTestPermissions.grant(instrumentation);
         priorOverlayMode = appOpMode("SYSTEM_ALERT_WINDOW");
         priorCameraMode = appOpMode("CAMERA");
         shell("appops set " + context.getPackageName() + " SYSTEM_ALERT_WINDOW deny");
@@ -305,6 +302,8 @@ public final class DirectWidgetInstrumentedTest {
             await("first tap reserves one locked start before project I/O", 5_000,
                     () -> RecordingService.snapshot().state == RecordingService.State.STARTING && RecordingService.snapshot().locked);
             tapWidget();
+            await("the service receives the second tap while project resolution is blocked", 5_000,
+                    () -> (boolean) staticField(RecordingService.class, "stopRequested"));
         }
         await("the cancelled start and worker terminate", 15_000,
                 () -> !RecordingService.isBusy() && activeRecorder() == null);
@@ -338,6 +337,7 @@ public final class DirectWidgetInstrumentedTest {
         launchHost();
         tapWidget();
         RecordingService.Snapshot first = awaitAudio();
+        PendingIntent oldNotification = RecordingService.notificationStop(context, first);
         awaitRecordingWidget();
         cacheRenderedWidget();
         onMain(() -> RecordingService.stop(context));
@@ -353,6 +353,9 @@ public final class DirectWidgetInstrumentedTest {
             RecordingService.Snapshot second = awaitAudio();
             assertEquals(first.entryId, second.entryId);
             assertNotEquals(first.startedElapsedRealtime, second.startedElapsedRealtime);
+            assertNotEquals("The previous notification must never acquire the next recording's stop token",
+                    oldNotification, RecordingService.notificationStop(context, second));
+            oldNotification.send();
             int beforeClick = replayCachedWidget();
             await("the app is backgrounded before replaying the old STOP", 10_000, () -> onMainValue(() ->
                     ActivityLifecycleMonitorRegistry.getInstance().getLifecycleStageOf(launched.get()) == Stage.STOPPED));

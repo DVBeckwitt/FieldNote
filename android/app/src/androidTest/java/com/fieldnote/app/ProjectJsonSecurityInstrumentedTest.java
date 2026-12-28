@@ -197,7 +197,114 @@ public final class ProjectJsonSecurityInstrumentedTest {
         assertEquals("json-security-project", store.readProject(documentUri(destination)).getString("id"));
     }
 
+    @Test public void multibyteTextSurvivesReaderBoundariesAndRejectsIncompleteBytes() throws Exception {
+        String prefix = "{\"message\":\"";
+        char[] padding = new char[16 * 1024];
+        Arrays.fill(padding, 'x');
+        for (int boundary : new int[]{1024, 8192, 16384}) {
+            for (int split = 1; split <= 3; split++) {
+                String message = new String(padding, 0, boundary - prefix.length() - split) + "🧪水";
+                byte[] bytes = (prefix + message + "\"}").getBytes(StandardCharsets.UTF_8);
+                assertEquals(message, ProjectJson.parseObject(bytes).getString("message"));
+                byte[] cut = Arrays.copyOf(bytes, boundary);
+                assertThrows(ProjectJson.UnsupportedDocumentException.class, () -> ProjectJson.parseObject(cut));
+                bytes[boundary] = (byte) 0xff;
+                assertThrows(ProjectJson.UnsupportedDocumentException.class, () -> ProjectJson.parseObject(bytes));
+            }
+        }
+    }
+
+    @Test public void typedParsingMatchesAndroidForNumbersEscapesAndNestedFields() throws Exception {
+        String[] values = {
+                "0", "-0", "-0.0", "0.0", "1", "2147483647", "-2147483648", "2147483648",
+                "-2147483649", "9223372036854775807", "-9223372036854775808",
+                "9223372036854775808", "-9223372036854775809", "9007199254740993", "1e-5",
+                "1.23456789E+15", "-1e-500", "4.9E-324", "1.7976931348623157e308",
+                "true", "false", "null", "\"null\"", "\"123\"", "\"\\u0000\\r\\t\\f\\b\\n\"",
+                "\"\\uD83E\\uDDEA\"", "\"escape\\\\uD800\"", "\"A\\\\\\\"B\\/C\"",
+                "\"水 ΔT 👩🏽‍🔬\"", "[]", "{}", "{\"k\":1,\"k\":2}", "[null,{},[],\"\",-1]"
+        };
+        StringBuilder row = new StringBuilder();
+        for (String value : values) {
+            String json = "{\"meta\\u0064ata\":{\"value\":" + value + "},\"other\":[" + value
+                    + ",{\"\":null}],\"id\":\"🧪\"}";
+            assertSameJsonTypes(new JSONObject(json), ProjectJson.parseObject(json));
+            if (row.length() > 0) row.append(',');
+            row.append(json);
+        }
+        String json = "{\"entries\":[" + row + "],\"extra\":\"";
+        StringBuilder longText = new StringBuilder();
+        while (longText.length() < 8192) longText.append("Journal 🌎\\nΔT\\u0001\\t");
+        String complete = json + longText + "\"}";
+        assertSameJsonTypes(new JSONObject(complete), ProjectJson.parseObject(complete.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private void assertSameJsonTypes(Object expected, Object actual) throws Exception {
+        assertEquals(expected.getClass(), actual.getClass());
+        if (expected instanceof JSONArray items) {
+            JSONArray array = (JSONArray) actual;
+            assertEquals(items.length(), array.length());
+            for (int i = 0; i < items.length(); i++) assertSameJsonTypes(items.get(i), array.get(i));
+        } else if (expected instanceof JSONObject object) {
+            JSONObject result = (JSONObject) actual;
+            assertEquals(object.toString(), result.toString());
+            var names = object.keys();
+            while (names.hasNext()) {
+                String key = names.next();
+                assertSameJsonTypes(object.get(key), result.get(key));
+            }
+        } else assertEquals(expected, actual);
+    }
+
+    @Test public void malformedUnicodeCannotAuthorizeZipRecovery() throws Exception {
+        assertExternalZipPreserved(indexWithMetadata("{\"station\":\"\\ud800\"}"));
+    }
+
+    @Test public void invalidUtf8AndEscapedSurrogatesAreRejectedWithoutUsingLegacyBackups() throws Exception {
+        byte[] backup = indexWithMetadata("{}");
+        List<byte[]> invalid = new ArrayList<>();
+        invalid.add(indexWithMetadata("{\"\\udc00\":true}"));
+        invalid.add(indexWithMetadata("{\"n\":\"\\ud800\"}"));
+        invalid.add(indexWithMetadata("{\"n\":\"\\udc00\\ud800\"}"));
+        for (String encoded : new String[]{"ff", "c080", "eda080", "f480", "f4908080", "e08080", "80"}) {
+            int count = encoded.length() / 2;
+            byte[] bytes = indexWithMetadata("{\"n\":\"" + "####".substring(0, count) + "\"}");
+            int offset = new String(bytes, StandardCharsets.UTF_8).indexOf('#');
+            for (int i = 0; i < count; i++) bytes[offset + i] = (byte) Integer.parseInt(encoded.substring(i * 2, i * 2 + 2), 16);
+            invalid.add(bytes);
+        }
+        for (int i = 0; i < invalid.size(); i++) {
+            byte[] encoded = invalid.get(i);
+            assertThrows("Invalid Unicode fixture " + i, IOException.class, () -> ProjectJson.parseObject(encoded));
+            File legacy = writeLegacy("invalid-text-" + i, invalid.get(i));
+            File fallback = new File(legacy, "index.backup.json");
+            Files.write(fallback.toPath(), backup);
+            assertRejected(treeUri(legacy), new File(legacy, "index.json"));
+            assertArrayEquals(backup, Files.readAllBytes(fallback.toPath()));
+            File archive = writeZip("invalid-text-" + i + ".zip", invalid.get(i));
+            assertRejected(documentUri(archive), archive);
+        }
+        File valid = writeZip("valid-text.zip", indexWithMetadata("{\"\\ud83e\\uddea\":\"\ufffd \\\\ud800\"}"));
+        JSONObject metadata = store.readProject(documentUri(valid)).getJSONArray("entries")
+                .getJSONObject(0).getJSONObject("textMetadata");
+        assertEquals("\ufffd \\ud800", metadata.getString("🧪"));
+    }
+
+    @Test public void archiveBuildDoesNotTruncateItsDestinationOnAnIncompleteCharacter() throws Exception {
+        File archive = writeZip("existing.zip", indexWithMetadata("{}"));
+        byte[] original = Files.readAllBytes(archive.toPath());
+        JSONObject next = store.readProject(documentUri(archive)).put("field", "bad\ud800");
+        assertThrows(IOException.class, () -> ProjectArchive.build(archive, next, path -> {
+            throw new AssertionError("No media");
+        }));
+        assertArrayEquals(original, Files.readAllBytes(archive.toPath()));
+    }
+
     @Test public void pendingRecoveryNeverOverwritesAnExternallyChangedOverComplexZip() throws Exception {
+        assertExternalZipPreserved(indexWithMetadata(deepMetadata(61)));
+    }
+
+    private void assertExternalZipPreserved(byte[] outsideIndex) throws Exception {
         File archive = writeZip("recovery-boundary.zip", indexWithMetadata("{}"));
         Uri project = documentUri(archive);
         TestDocumentsProvider.failNextZipWriteAfterTruncate();
@@ -207,13 +314,12 @@ public final class ProjectJsonSecurityInstrumentedTest {
         } catch (IOException expected) {
             assertNotNull(expected.getMessage());
         }
-        // This is a different, well-formed external document, not our interrupted write.
-        writeZip(archive.getName(), indexWithMetadata(deepMetadata(61)));
+        writeZip(archive.getName(), outsideIndex);
         byte[] external = Files.readAllBytes(archive.toPath());
         assertRejected(project, archive);
         try {
             store.retryPending();
-            fail("Unsupported external complexity must not authorize recovery over it");
+            fail("An unsupported external index must not authorize recovery over it");
         } catch (IOException expected) {
             assertNotNull(expected.getMessage());
         }

@@ -7,9 +7,18 @@ import android.provider.DocumentsContract;
 
 import java.util.List;
 
-/** External viewing intents only; the caller owns availability and permission error UI. */
+/** Storage locations and external viewing intents for projects. */
 public final class ProjectFiles {
     private ProjectFiles() { }
+
+    static String folderLabel(Uri uri) {
+        if (uri == null) return "No folder selected";
+        try { return DocumentsContract.getDocumentId(uri).replace("primary:", "Internal storage / ").replace(':', '/'); }
+        catch (IllegalArgumentException error) {
+            try { return DocumentsContract.getTreeDocumentId(uri).replace("primary:", "Internal storage / "); }
+            catch (IllegalArgumentException ignored) { return "Selected folder"; }
+        }
+    }
 
     /**
      * Opens the user-granted storage tree, which may be an ancestor of an imported project.

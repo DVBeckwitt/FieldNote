@@ -24,6 +24,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.IOException;
 import java.text.DateFormat;
 import java.util.Date;
 import java.util.List;
@@ -54,17 +55,29 @@ public final class WatchActivity extends Activity {
     private Button secondary;
     private AlertDialog dialog;
     private boolean resumed;
-    private boolean startOnResume;
+    private enum CaptureRequest { NONE, START, TOGGLE }
+    private CaptureRequest captureRequest = CaptureRequest.NONE;
     private boolean choosePhoneOnResume;
     private boolean requestingMicrophone;
     private boolean requestingNotifications;
-    private boolean sending;
-    private int sendGeneration;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         createControls();
-        startOnResume = state == null && isCaptureShortcut(getIntent());
+        if (state == null) {
+            if (isCaptureShortcut(getIntent())) captureRequest = CaptureRequest.TOGGLE;
+        } else {
+            requestingMicrophone = state.getBoolean("requestingMicrophone");
+            requestingNotifications = state.getBoolean("requestingNotifications");
+            choosePhoneOnResume = state.getBoolean("choosePhoneOnResume");
+        }
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putBoolean("requestingMicrophone", requestingMicrophone);
+        state.putBoolean("requestingNotifications", requestingNotifications);
+        state.putBoolean("choosePhoneOnResume", choosePhoneOnResume);
+        super.onSaveInstanceState(state);
     }
 
     @Override protected void onStart() {
@@ -77,7 +90,7 @@ public final class WatchActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (!isCaptureShortcut(intent) || requestingMicrophone || requestingNotifications) return;
-        startOnResume = true;
+        captureRequest = CaptureRequest.TOGGLE;
         startIfRequested();
     }
 
@@ -154,12 +167,12 @@ public final class WatchActivity extends Activity {
         primary.setText(canRequestMicrophone() ? R.string.start : R.string.open_settings);
         primary.setEnabled(true);
         primary.setOnClickListener(view -> {
-            startOnResume = true;
+            captureRequest = CaptureRequest.START;
             if (canRequestMicrophone()) startIfRequested();
             else openAppSettings();
         });
         secondary.setText(WatchUploader.phoneAddress(this) == null ? R.string.connect_phone : R.string.phone_transfer);
-        secondary.setEnabled(!sending);
+        secondary.setEnabled(!WatchRecordingService.sendingSaved());
         secondary.setOnClickListener(view -> showTransferOptions());
     }
 
@@ -169,13 +182,13 @@ public final class WatchActivity extends Activity {
         updateTimer.run();
         primary.setText(R.string.stop);
         primary.setEnabled(true);
-        primary.setOnClickListener(view -> WatchRecordingService.finish(this, true));
+        primary.setOnClickListener(view -> WatchRecordingService.finish(true));
         secondary.setText(R.string.discard);
         secondary.setEnabled(true);
         secondary.setOnClickListener(view -> showDialog(new AlertDialog.Builder(this)
                 .setTitle(R.string.discard_title)
                 .setNegativeButton(R.string.continue_recording, null)
-                .setPositiveButton(R.string.discard, (dialog, which) -> WatchRecordingService.finish(this, false))));
+                .setPositiveButton(R.string.discard, (dialog, which) -> WatchRecordingService.finish(false))));
     }
 
     private void renderServiceState() {
@@ -185,7 +198,7 @@ public final class WatchActivity extends Activity {
         switch (capture.state()) {
             case RECORDING -> renderRecording();
             case IDLE -> {
-                int message = sending ? R.string.sending : capture.message();
+                int message = capture.message();
                 if (message == R.string.ready && WatchUploader.phoneAddress(this) == null) {
                     message = R.string.setup_phone;
                 }
@@ -196,7 +209,7 @@ public final class WatchActivity extends Activity {
                 timer.setVisibility(View.GONE);
                 primary.setText(R.string.stop);
                 primary.setEnabled(capture.state() == WatchRecordingService.State.STARTING);
-                primary.setOnClickListener(view -> WatchRecordingService.finish(this, true));
+                primary.setOnClickListener(view -> WatchRecordingService.finish(true));
                 secondary.setEnabled(false);
             }
         }
@@ -212,12 +225,13 @@ public final class WatchActivity extends Activity {
     }
 
     private void startIfRequested() {
-        if (!resumed || !startOnResume || requestingMicrophone || requestingNotifications) return;
-        startOnResume = false;
+        if (!resumed || captureRequest == CaptureRequest.NONE || requestingMicrophone || requestingNotifications) return;
+        CaptureRequest request = captureRequest;
+        captureRequest = CaptureRequest.NONE;
         dismissDialog();
         WatchRecordingService.State state = WatchRecordingService.snapshot().state();
         if (state == WatchRecordingService.State.RECORDING || state == WatchRecordingService.State.STARTING) {
-            WatchRecordingService.finish(this, true);
+            if (request == CaptureRequest.TOGGLE) WatchRecordingService.finish(true);
             return;
         }
         if (state != WatchRecordingService.State.IDLE) return;
@@ -246,17 +260,17 @@ public final class WatchActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
-        if (requestCode == MICROPHONE_REQUEST) {
+        if (requestCode == MICROPHONE_REQUEST && requestingMicrophone) {
             requestingMicrophone = false;
             if (hasMicrophone()) {
-                startOnResume = true;
+                captureRequest = CaptureRequest.START;
                 startIfRequested();
-            } else {
+            } else if (WatchRecordingService.snapshot().state() == WatchRecordingService.State.IDLE) {
                 renderIdle(R.string.permission_required);
             }
-        } else if (requestCode == NOTIFICATION_REQUEST) {
+        } else if (requestCode == NOTIFICATION_REQUEST && requestingNotifications) {
             requestingNotifications = false;
-            startOnResume = true;
+            captureRequest = CaptureRequest.START;
             startIfRequested();
         } else if (requestCode == BLUETOOTH_REQUEST) {
             if (WatchUploader.hasPermission(this)) choosePhone();
@@ -300,12 +314,23 @@ public final class WatchActivity extends Activity {
                 .setTitle(R.string.choose_phone)
                 .setItems(names, (dialog, item) -> {
                     WatchUploader.setPhone(this, phones.get(item).address());
-                    renderIdle(WatchRecordingQueue.pending(this).isEmpty() ? R.string.ready : R.string.saved_on_watch);
+                    List<WatchRecordingQueue.Capture> pending = savedRecordings();
+                    if (pending != null) renderIdle(pending.isEmpty() ? R.string.ready : R.string.saved_on_watch);
                 }));
     }
 
+    private List<WatchRecordingQueue.Capture> savedRecordings() {
+        try {
+            return WatchRecordingQueue.pending(this);
+        } catch (IOException | SecurityException unavailable) {
+            renderIdle(R.string.queue_unavailable);
+            return null;
+        }
+    }
+
     private void chooseSavedRecording() {
-        List<WatchRecordingQueue.Capture> pending = WatchRecordingQueue.pending(this);
+        List<WatchRecordingQueue.Capture> pending = savedRecordings();
+        if (pending == null) return;
         if (pending.isEmpty()) {
             renderIdle(R.string.nothing_to_send);
             return;
@@ -326,29 +351,14 @@ public final class WatchActivity extends Activity {
     }
 
     private void sendSaved(WatchRecordingQueue.Capture capture) {
-        int generation = ++sendGeneration;
-        sending = true;
-        renderIdle(R.string.sending);
-        WatchUploader.sendCapture(this, capture, result -> {
-            if (generation != sendGeneration || isDestroyed()) return;
-            sending = false;
-            if (WatchRecordingService.snapshot().state() != WatchRecordingService.State.IDLE) return;
-            if (result.error() == null) {
-                renderIdle(result.pending() == 0 ? R.string.sent : R.string.sent_with_pending);
-            } else {
-                renderIdle(R.string.saved_on_watch);
-                if (resumed) {
-                    Toast.makeText(this, result.error(), Toast.LENGTH_LONG).show();
-                }
-            }
-        });
+        WatchRecordingService.sendSaved(this, capture);
     }
 
     private void openAppSettings() {
         try {
             startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", getPackageName(), null)));
         } catch (ActivityNotFoundException ex) {
-            startOnResume = false;
+            captureRequest = CaptureRequest.NONE;
             choosePhoneOnResume = false;
             Toast.makeText(this, R.string.settings_unavailable, Toast.LENGTH_LONG).show();
         }

@@ -4,15 +4,18 @@ import static org.junit.Assert.*;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.Dialog;
 import android.app.Instrumentation;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.net.Uri;
-import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
@@ -98,10 +101,7 @@ public final class QuickCaptureInstrumentedTest {
         assertTrue(bookmarks.edit().clear().commit());
         // As in NativeCaptureInstrumentedTest, grants are additive on the isolated
         // debug installation. Revoking them can terminate the in-process runner.
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.RECORD_AUDIO);
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.CAMERA);
-        if (Build.VERSION.SDK_INT >= 33)
-            instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.POST_NOTIFICATIONS);
+        CaptureTestPermissions.grant(instrumentation, Manifest.permission.CAMERA);
         TestDocumentsProvider.clearFailures();
         await("previous publication is idle", 30_000, () -> !ProjectPublisher.snapshot().running);
         File base = TestDocumentsProvider.rootDirectory(context);
@@ -157,6 +157,146 @@ public final class QuickCaptureInstrumentedTest {
                 shell("appops set " + ownPackage() + " SYSTEM_ALERT_WINDOW " + priorOverlayMode);
             TestDocumentsProvider.clearFailures();
         }
+    }
+
+    private Context unavailableServices() {
+        return new ContextWrapper(context) {
+            @Override public Context getApplicationContext() { return this; }
+            @Override public ComponentName startForegroundService(Intent service) { return null; }
+            @Override public ComponentName startService(Intent service) { return null; }
+        };
+    }
+
+    @Test public void notificationRefreshFailureDoesNotEscapeTheRecorder() throws Exception {
+        AtomicBoolean attempted = new AtomicBoolean();
+        Context unavailable = new ContextWrapper(context) {
+            @Override public Object getSystemService(String name) {
+                if (!NOTIFICATION_SERVICE.equals(name)) return super.getSystemService(name);
+                attempted.set(true);
+                throw new IllegalStateException("The notification service did not respond");
+            }
+        };
+        RecordingService service = new RecordingService();
+        var attach = ContextWrapper.class.getDeclaredMethod("attachBaseContext", Context.class);
+        attach.setAccessible(true);
+        attach.invoke(service, unavailable);
+        setField(service, "foregroundStarted", true);
+        var refresh = RecordingService.class.getDeclaredMethod("updateNotification");
+        refresh.setAccessible(true);
+        refresh.invoke(service);
+        assertTrue("The recorder attempted its status update", attempted.get());
+    }
+
+    @Test public void stateBroadcastFailureDoesNotStrandTheRecorder() throws Exception {
+        Uri project = createProject("Recorder status unavailable");
+        launch(ordinaryIntent());
+        awaitSettled();
+        AtomicBoolean attempted = new AtomicBoolean();
+        Context unavailable = new ContextWrapper(context) {
+            @Override public Context getApplicationContext() { return this; }
+            @Override public void sendBroadcast(Intent intent, String permission) {
+                if (!RecordingService.ACTION_STATE.equals(intent.getAction())) { super.sendBroadcast(intent, permission); return; }
+                attempted.set(true);
+                throw new IllegalStateException("The activity manager did not respond");
+            }
+        };
+        onMain(() -> {
+            RecordingService.start(unavailable, project, "send-failed");
+            RecordingService.lock(unavailable);
+        });
+        assertTrue(attempted.get());
+        RecordingService.Snapshot capture = awaitLockedRecording();
+        assertEquals("send-failed", capture.entryId);
+        stopAndVerify(capture);
+    }
+
+    @Test public void unavailableServiceLeavesTheMicrophoneReadyForANewRequest() throws Exception {
+        Uri project = createProject("Service unavailable");
+        launch(ordinaryIntent());
+        awaitSettled();
+        onMain(() -> {
+            RecordingService.start(unavailableServices(), project, "cancelled");
+            assertEquals(RecordingService.State.ERROR, RecordingService.snapshot().state);
+            assertFalse(RecordingService.isBusy());
+            assertNotNull(RecordingService.snapshot().error);
+            RecordingService.start(activity, project, "retry");
+            RecordingService.lock(activity);
+        });
+        RecordingService.Snapshot retry = awaitLockedRecording();
+        assertEquals("retry", retry.entryId);
+        stopAndVerify(retry);
+        assertEquals(1, audioCount(store.readProject(project)));
+    }
+
+    @Test public void recordingErrorsBelongToTheirProjectAndAllowAnExplicitShortcutRetry() throws Exception {
+        Uri previous = createProject("Older notebook");
+        Uri selected = createProject("Current notebook");
+        store.setCurrentProject(selected);
+        launch(ordinaryIntent());
+        awaitSettled();
+        onMain(() -> RecordingService.start(unavailableServices(), previous, "old-failure"));
+        await("the failure reaches the notebook", 5_000, () -> {
+            AtomicBoolean observed = new AtomicBoolean();
+            onMain(() -> observed.set(readField(activity, "observedState") == RecordingService.State.ERROR));
+            return observed.get();
+        });
+        onMain(() -> {
+            android.widget.TextView status = activity.findViewById(R.id.record_status);
+            assertFalse("An older notebook's failure must not cover the current notebook",
+                    "Capture needs attention".contentEquals(status.getText()));
+            RecordingService.start(unavailableServices(), selected, "current-failure");
+        });
+        await("the current notebook's recording failure is visible", 5_000, () -> !isFocused());
+        launchRecordAndAwaitDelivery();
+        RecordingService.Snapshot retry = awaitLockedRecording();
+        assertEquals(selected, retry.projectUri);
+        stopAndVerify(retry);
+        assertEquals(0, audioCount(store.readProject(previous)));
+        assertEquals(1, audioCount(store.readProject(selected)));
+    }
+
+    @Test public void missingStopServiceStillFinalizesTheActiveRecording() throws Exception {
+        createProject("Stop fallback");
+        launch(RecordingShortcuts.recordIntent(context));
+        RecordingService.Snapshot capture = awaitLockedRecording();
+        awaitRecordableDuration();
+        onMain(() -> RecordingService.stop(unavailableServices()));
+        await("the service stops its own microphone", 10_000,
+                () -> RecordingService.snapshot().state == RecordingService.State.IDLE);
+        await("the fallback saves the original", 30_000, () -> !ProjectPublisher.snapshot().running);
+        verifySavedAudio(capture);
+    }
+
+    @Test public void missingFloatingServiceDoesNotReportASuccessfulHandoff() throws Exception {
+        Uri project = createProject("Floating service unavailable");
+        allowOverlay();
+        onMain(() -> assertFalse(FloatingRecorderService.show(unavailableServices(), project)));
+        assertFalse(FloatingRecorderService.isShowing());
+    }
+
+    @Test public void unavailableWatchReceiverReportsFailureBeforeClaimingToListen() {
+        Context receiver = new ContextWrapper(unavailableServices()) {
+            @Override public int checkSelfPermission(String permission) {
+                return Manifest.permission.BLUETOOTH_CONNECT.equals(permission)
+                        ? PackageManager.PERMISSION_GRANTED : super.checkSelfPermission(permission);
+            }
+            @Override public boolean stopService(Intent service) { return false; }
+        };
+        try {
+            assertThrows(IllegalStateException.class, () -> WatchReceiverService.start(receiver, "00:00:00:00:00:01"));
+            assertTrue(WatchReceiverService.status().contains("could not start"));
+            Context blockedUpdates = new ContextWrapper(receiver) {
+                @Override public void sendBroadcast(Intent intent, String permission) {
+                    throw new IllegalStateException("Could not deliver watch status");
+                }
+            };
+            IllegalStateException failure = assertThrows(IllegalStateException.class,
+                    () -> WatchReceiverService.start(blockedUpdates, "00:00:00:00:00:01"));
+            assertEquals("The watch receiver service is unavailable.", failure.getMessage());
+            assertTrue(WatchReceiverService.status().contains("could not start"));
+            WatchReceiverService.stop(blockedUpdates);
+            assertEquals("Watch capture is off.", WatchReceiverService.status());
+        } finally { WatchReceiverService.stop(receiver); }
     }
 
     @Test public void activityColdRecordNowUsesLatestCreatedProjectAndIgnoresSuppliedAttachment() throws Exception {
@@ -451,6 +591,59 @@ public final class QuickCaptureInstrumentedTest {
         assertEquals(2, audioCount(store.readProject(project)));
     }
 
+    @Test public void openingSettingsWhileResolvingCancelsRecordNow() throws Exception {
+        navigateWhileResolving(R.id.settings_button, "settingsDialog");
+    }
+
+    @Test public void openingANoteWhileResolvingCancelsRecordNow() throws Exception {
+        navigateWhileResolving(R.id.recent_note_card, "entryViewer");
+    }
+
+    @Test public void openingAllNotesWhileResolvingCancelsRecordNow() throws Exception {
+        navigateWhileResolving(R.id.show_all_notes, null);
+    }
+
+    private void navigateWhileResolving(int control, String dialogField) throws Exception {
+        Uri selected = createProject("Read the existing notebook");
+        addText(selected, "Current note");
+        Uri latest = createProject("Quick capture destination");
+        store.setCurrentProject(selected);
+        launch(ordinaryIntent());
+        awaitSettled();
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService resolver = (ExecutorService) readField(activity, "quickIo");
+        var blocked = resolver.submit(() -> release.await(15, TimeUnit.SECONDS));
+        AtomicReference<Dialog> opened = new AtomicReference<>();
+        try {
+            launchRecordAndAwaitDelivery();
+            assertTrue(mainBoolean("quickResolving"));
+            onMain(() -> {
+                if (control == R.id.show_all_notes)
+                    assertTrue(activity.findViewById(R.id.recent_note_card).performAccessibilityAction(control, null));
+                else assertTrue(activity.findViewById(control).performClick());
+                if (dialogField != null) {
+                    opened.set((Dialog) readField(activity, dialogField));
+                    assertTrue(opened.get().isShowing());
+                }
+            });
+            if (dialogField != null) await("navigation takes focus", 5_000, () -> !isFocused());
+        } finally {
+            release.countDown();
+        }
+        assertTrue(blocked.get(5, TimeUnit.SECONDS));
+        resolver.submit(() -> {}).get(10, TimeUnit.SECONDS);
+        onMain(() -> {
+            if (opened.get() != null) {
+                assertTrue("Resolving must not close the user's selection", opened.get().isShowing());
+                opened.get().dismiss();
+            }
+        });
+        awaitSettled();
+        assertNoCaptureFor(500);
+        assertEquals("Navigation keeps the current notebook selected", selected, store.currentProject());
+        assertEquals(0, audioCount(store.readProject(latest)));
+    }
+
     @Test public void backgroundedPendingRequestAndStalePermissionCallbackCannotStartLater() throws Exception {
         Uri project = createProject("Cancel an unresolved launch");
         launch(RecordingShortcuts.recordIntent(context));
@@ -467,9 +660,13 @@ public final class QuickCaptureInstrumentedTest {
             await("quick resolver waits for uncached project access", 5_000,
                     () -> mainBoolean("quickResolving"));
             MainActivity waiting = activity;
-            onMain(() -> assertTrue(waiting.moveTaskToBack(true)));
-            await("real background transition cancels the pending request", 5_000,
-                    () -> stageOf(waiting) == Stage.STOPPED);
+            AtomicReference<Bundle> saved = new AtomicReference<>();
+            try (var observer = new MainActivityStateObserver(context, saved::set, null)) {
+                onMain(() -> assertTrue(waiting.moveTaskToBack(true)));
+                await("real background transition cancels the pending request", 5_000,
+                        () -> stageOf(waiting) == Stage.STOPPED && saved.get() != null);
+            }
+            assertEquals("Restoring the stopped task cannot replay Record now", 0, saved.get().getInt("quickMode"));
             onMain(() -> assertEquals(0, ((Number) readField(waiting, "quickMode")).intValue()));
             barrier.release();
             await("prior folder publication completes", 20_000, () -> !ProjectPublisher.snapshot().running);
@@ -503,14 +700,18 @@ public final class QuickCaptureInstrumentedTest {
         return store.saveText(project, null, text, null).getString("id");
     }
 
-    private void showOwnedOverlay(Uri project) throws Exception {
-        assertTrue(ownedProjects.contains(project));
-        assertNull(activeOverlay());
+    private void allowOverlay() throws Exception {
         String appOps = shell("appops get " + ownPackage() + " SYSTEM_ALERT_WINDOW");
         Matcher mode = Pattern.compile("(?m)^\\s*SYSTEM_ALERT_WINDOW:\\s*(allow|ignore|deny|default|foreground)\\b").matcher(appOps);
         priorOverlayMode = mode.find() ? mode.group(1) : "default";
         shell("appops set " + ownPackage() + " SYSTEM_ALERT_WINDOW allow");
         await("the test app receives overlay permission", 5_000, () -> Settings.canDrawOverlays(context));
+    }
+
+    private void showOwnedOverlay(Uri project) throws Exception {
+        assertTrue(ownedProjects.contains(project));
+        assertNull(activeOverlay());
+        allowOverlay();
         onMain(() -> {
             assertTrue(FloatingRecorderService.show(activity, project));
             overlayRequested = true;

@@ -39,7 +39,10 @@ public final class TestDocumentsProvider extends ContentProvider {
     private static final AtomicReference<String> FAIL_WORKING_INDEX_WRITE_AFTER_TRUNCATE = new AtomicReference<>();
     private static final AtomicInteger FAIL_ZIP_WRITES = new AtomicInteger();
     private static final AtomicInteger FAIL_ZIP_WRITES_AFTER_TRUNCATE = new AtomicInteger();
-    private static final AtomicReference<ReadFailures> FAIL_ZIP_READS = new AtomicReference<>();
+    private static final AtomicReference<ReadProbe> READ_PROBE = new AtomicReference<>();
+    private static final AtomicReference<ReadProbe> MEDIA_LISTINGS = new AtomicReference<>();
+    private static final AtomicReference<Runnable> BEFORE_MEDIA_RENAME = new AtomicReference<>();
+    private static volatile boolean refuseMediaCleanup;
     private static final AtomicReference<WriteBarrier> NEXT_WRITE = new AtomicReference<>();
     private static final Set<WriteBarrier> WRITE_BARRIERS = ConcurrentHashMap.newKeySet();
     private static final String[] DOCUMENT_COLUMNS = {
@@ -68,6 +71,10 @@ public final class TestDocumentsProvider extends ContentProvider {
     /** Fails before truncating the canonical index; recovery files remain real. */
     public static void failNextCanonicalIndexWrite() { FAIL_CANONICAL_INDEX_WRITES.set(1); }
     public static void failNextZipWrite() { FAIL_ZIP_WRITES.set(1); }
+    public static void beforeNextMediaRename(Runnable action) {
+        if (!BEFORE_MEDIA_RENAME.compareAndSet(null, action)) throw new IllegalStateException("Rename already armed");
+    }
+    public static void refuseMediaCleanup() { refuseMediaCleanup = true; }
     /** Models a provider that truncates the archive and then fails the write. */
     public static void failNextZipWriteAfterTruncate() { FAIL_ZIP_WRITES_AFTER_TRUNCATE.set(1); }
     /** Models a provider failure while replacing the working project's index. */
@@ -79,17 +86,38 @@ public final class TestDocumentsProvider extends ContentProvider {
 
     /** Models temporary read/access failure without denying writes or changing stored bytes. */
     public static void failZipReads(Uri archive, int count) {
-        if (archive == null || !AUTHORITY.equals(archive.getAuthority()) || count < 1)
+        if (count < 1 || archive == null || !DocumentsContract.getDocumentId(archive).endsWith(".zip"))
             throw new IllegalArgumentException("Select a private test ZIP and a positive failure count");
-        FAIL_ZIP_READS.set(new ReadFailures(DocumentsContract.getDocumentId(archive), count));
+        monitorReads(archive, count);
     }
 
-    private static final class ReadFailures {
+    public static AtomicInteger monitorReads(Uri document, int failFirst) {
+        return monitorReads(document, failFirst, null);
+    }
+
+    public static AtomicInteger monitorReads(Uri document, int failFirst, Runnable beforeFirst) {
+        if (document == null || !AUTHORITY.equals(document.getAuthority()) || failFirst < 0)
+            throw new IllegalArgumentException("Select a private test document and a nonnegative failure count");
+        ReadProbe probe = new ReadProbe(DocumentsContract.getDocumentId(document), failFirst, beforeFirst);
+        READ_PROBE.set(probe);
+        return probe.attempts;
+    }
+
+    public static AtomicInteger monitorMediaListings(Uri project, int failFirst) {
+        ReadProbe probe = new ReadProbe(DocumentsContract.getDocumentId(project) + "/media", failFirst, null);
+        MEDIA_LISTINGS.set(probe);
+        return probe.attempts;
+    }
+
+    private static final class ReadProbe {
         final String documentId;
-        final AtomicInteger remaining;
-        ReadFailures(String documentId, int count) {
+        final int failFirst;
+        final AtomicInteger attempts = new AtomicInteger();
+        final Runnable beforeFirst;
+        ReadProbe(String documentId, int failFirst, Runnable beforeFirst) {
             this.documentId = documentId;
-            remaining = new AtomicInteger(count);
+            this.failFirst = failFirst;
+            this.beforeFirst = beforeFirst;
         }
     }
 
@@ -165,7 +193,10 @@ public final class TestDocumentsProvider extends ContentProvider {
         FAIL_WORKING_INDEX_WRITE_AFTER_TRUNCATE.set(null);
         FAIL_ZIP_WRITES.set(0);
         FAIL_ZIP_WRITES_AFTER_TRUNCATE.set(0);
-        FAIL_ZIP_READS.set(null);
+        READ_PROBE.set(null);
+        MEDIA_LISTINGS.set(null);
+        BEFORE_MEDIA_RENAME.set(null);
+        refuseMediaCleanup = false;
         WriteBarrier armed = NEXT_WRITE.getAndSet(null);
         if (armed != null) armed.release();
         for (WriteBarrier barrier : WRITE_BARRIERS) barrier.release();
@@ -177,6 +208,10 @@ public final class TestDocumentsProvider extends ContentProvider {
             File document = resolve(documentId(uri));
             MatrixCursor cursor = new MatrixCursor(projection == null ? DOCUMENT_COLUMNS : projection);
             if ("children".equals(uri.getLastPathSegment())) {
+                ReadProbe probe = MEDIA_LISTINGS.get();
+                if (probe != null && probe.documentId.equals(documentId(uri))
+                        && probe.attempts.incrementAndGet() <= probe.failFirst)
+                    throw new FileNotFoundException("The media folder is unavailable");
                 if (!document.isDirectory()) throw new FileNotFoundException("Not a directory");
                 File[] children = document.listFiles();
                 if (children == null) throw new FileNotFoundException("Directory unavailable");
@@ -201,11 +236,12 @@ public final class TestDocumentsProvider extends ContentProvider {
         try {
             File file = resolve(documentId(uri));
             if (file.isDirectory()) throw new FileNotFoundException("Cannot open directory as a file");
-            ReadFailures readFailures = FAIL_ZIP_READS.get();
-            if (!mode.contains("w") && file.getName().endsWith(".zip") && readFailures != null
-                    && readFailures.documentId.equals(documentId(uri))
-                    && readFailures.remaining.getAndUpdate(value -> Math.max(0, value - 1)) > 0)
-                throw new FileNotFoundException("Injected temporary ZIP read failure");
+            ReadProbe probe = READ_PROBE.get();
+            if (!mode.contains("w") && probe != null && probe.documentId.equals(documentId(uri))) {
+                int attempt = probe.attempts.incrementAndGet();
+                if (attempt == 1 && probe.beforeFirst != null) probe.beforeFirst.run();
+                if (attempt <= probe.failFirst) throw new FileNotFoundException("Injected temporary document read failure");
+            }
             if (mode.contains("w") && file.getName().equals("index.json")
                     && FAIL_CANONICAL_INDEX_WRITES.getAndUpdate(value -> Math.max(0, value - 1)) > 0) {
                 throw new FileNotFoundException("Injected canonical-index write failure");
@@ -278,12 +314,17 @@ public final class TestDocumentsProvider extends ContentProvider {
                 if (document.equals(root.getCanonicalFile())) throw new IOException("Cannot rename root");
                 File target = new File(document.getParentFile(), safeName(extras.getString(DocumentsContract.Document.COLUMN_DISPLAY_NAME)));
                 requireInside(target);
+                if (document.getName().endsWith(".pending")) {
+                    Runnable action = BEFORE_MEDIA_RENAME.getAndSet(null);
+                    if (action != null) action.run();
+                }
                 if (target.exists() || !document.renameTo(target)) throw new IOException("Could not rename document");
                 result.putParcelable("uri", resultUri(uri, idFor(target)));
                 return result;
             }
             if ("android:deleteDocument".equals(method)) {
                 if (document.equals(root.getCanonicalFile())) throw new IOException("Cannot delete root");
+                if (refuseMediaCleanup && document.getName().endsWith(".pending")) throw new IOException("Cleanup unavailable");
                 deleteTree(document);
                 return result;
             }

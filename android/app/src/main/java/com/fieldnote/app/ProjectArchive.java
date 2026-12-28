@@ -13,7 +13,6 @@ import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.math.BigDecimal;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -84,7 +83,7 @@ public final class ProjectArchive {
                 verifyZipFingerprint(directory, consume(zip.getInputStream(directory), 0, 0, actual, null));
             }
             try {
-                index = ProjectJson.parseObject(new String(indexBytes.toByteArray(), StandardCharsets.UTF_8));
+                index = ProjectJson.parseObject(indexBytes.toByteArray());
             } catch (JSONException invalid) {
                 throw new IOException("The archive's index.json is not valid JSON.", invalid);
             }
@@ -127,7 +126,7 @@ public final class ProjectArchive {
         byte[] indexBytes;
         try {
             snapshot = ProjectJson.parseObject(index.toString());
-            indexBytes = snapshot.toString(2).getBytes(StandardCharsets.UTF_8);
+            indexBytes = ProjectJson.encode(snapshot.toString(2));
         } catch (JSONException | RuntimeException invalid) {
             throw new IOException("The project index could not be encoded.", invalid);
         }
@@ -267,13 +266,13 @@ public final class ProjectArchive {
         EntryAnnotations.validateTags(entry);
         if (entry.has("title")) {
             Object title = entry.opt("title");
-            if (!(title instanceof String) || ((String) title).length() > 200) {
+            if (!(title instanceof String) || ((String) title).length() > EntryAnnotations.TITLE_LENGTH) {
                 throw new IOException("An entry title must be a string of at most 200 characters.");
             }
         }
         if (entry.has("text")) {
             String text = requiredString(entry, "text");
-            if (text.length() > 100_000 || text.codePoints().allMatch(codePoint ->
+            if (text.length() > EntryAnnotations.TEXT_LENGTH || text.codePoints().allMatch(codePoint ->
                     Character.isWhitespace(codePoint) || Character.isSpaceChar(codePoint))) {
                 throw new IOException("Entry text must be nonblank and at most 100,000 characters.");
             }
@@ -305,7 +304,7 @@ public final class ProjectArchive {
 
     private static Instant parseInstant(String text, String label) throws IOException {
         try {
-            Instant instant = Instant.parse(text);
+            Instant instant = ProjectTime.parse(text);
             instant.toEpochMilli();
             return instant;
         } catch (RuntimeException invalid) { throw new IOException("The archive contains an invalid " + label + ".", invalid); }
@@ -364,17 +363,17 @@ public final class ProjectArchive {
         }
     }
 
-    private static MessageDigest sha256() throws IOException {
+    static MessageDigest sha256() throws IOException {
         try { return MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException impossible) { throw new IOException("SHA-256 is unavailable.", impossible); }
     }
 
-    private static String hex(byte[] bytes) {
-        char[] digits = "0123456789abcdef".toCharArray();
+    static String hex(byte[] bytes) {
+        String digits = "0123456789abcdef";
         char[] result = new char[bytes.length * 2];
         for (int i = 0; i < bytes.length; i++) {
-            result[i * 2] = digits[(bytes[i] & 0xff) >>> 4];
-            result[i * 2 + 1] = digits[bytes[i] & 0x0f];
+            result[i * 2] = digits.charAt((bytes[i] & 0xff) >>> 4);
+            result[i * 2 + 1] = digits.charAt(bytes[i] & 0x0f);
         }
         return new String(result);
     }

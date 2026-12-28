@@ -64,10 +64,11 @@ public final class InlineCameraInstrumentedTest {
             });
             InlineCamera inline = controller.get();
             Class<?> jobClass = Class.forName("com.fieldnote.app.InlineCamera$Job");
-            Constructor<?> constructor = jobClass.getDeclaredConstructor(InlineCamera.class, Uri.class, String.class, boolean.class);
+            Constructor<?> constructor = jobClass.getDeclaredConstructor(InlineCamera.class, Uri.class, String.class,
+                    boolean.class, String.class);
             constructor.setAccessible(true);
             Object job = constructor.newInstance(inline, Uri.parse("content://fieldnote-test/cancelled-video"),
-                    UUID.randomUUID().toString(), true);
+                    UUID.randomUUID().toString(), true, UUID.randomUUID().toString());
             set(job, "file", original);
             set(inline, "current", job);
             set(inline, "busy", true);

@@ -6,11 +6,9 @@ Root access is neither needed nor used.
 
 ## Install
 
-For editable project folders and selectable offline transcription models, download
-`Fieldnote-1.1.0-beta.2.apk` from the
-[1.1.0 beta 2 release](https://github.com/DVBeckwitt/FieldNote/releases/tag/v1.1.0-beta.2).
-The [stable 1.0.0 release](https://github.com/DVBeckwitt/FieldNote/releases/tag/v1.0.0)
-also provides the Fieldnote Voice watch companion.
+Download `Fieldnote-1.1.0.apk` from the
+[Fieldnote 1.1.0 release](https://github.com/DVBeckwitt/FieldNote/releases/tag/v1.1.0).
+The same release includes the optional Fieldnote Voice watch companion.
 Transfer the APK to the phone and open it from Files. If prompted, allow that
 installer source to install apps, then complete installation. The published
 release uses the same signing certificate as earlier betas. Keep the existing
@@ -71,6 +69,14 @@ Tap a saved entry in all notes to view photos and play audio/video inside the
 app; Metadata opens separately. Attaching media later preserves each original
 capture timestamp. Names and text are stored in the project's metadata index.
 
+Notes can hold 100,000 characters. If a paste would exceed the limit,
+Fieldnote keeps the existing text and asks you to shorten the paste.
+When Android recreates the editor, your cursor and selection return with the draft.
+
+If **Recover older draft** appears, Fieldnote could not verify which project
+originally owned the text. Check the project name and folder, select **Save a
+new note**, then tap **Save copy**. This leaves existing notes unchanged.
+
 While held, the microphone shrinks to 84% and follows your thumb's displacement
 one-for-one from its fixed layout center. The home, guide, and targets keep that
 same fixed origin; they do not move with the circle. Release returns the circle
@@ -97,7 +103,7 @@ separate linked `.m4a`. Both originals remain in the same entry.
 
 This setup uses the Fieldnote phone build with watch support and the separate
 **Fieldnote Voice** app for Wear OS. Pair the watch with your Android phone first.
-Install `Fieldnote-Voice-1.0.0.apk` from the same release on the watch using
+Install `Fieldnote-Voice-1.1.0.apk` from the same release on the watch using
 [Wear OS wireless debugging](https://developer.android.com/training/wearables/get-started/debugging).
 The watch app requires Wear OS 3 or newer. See [build and install commands](BUILDING.md#wear-os-companion).
 
@@ -168,6 +174,8 @@ to stop and save. It does not require holding the shortcut. An already-running
 recording keeps its project and original file. If the floating control is open,
 Record now hides it and keeps that audio locked on the main screen instead of
 starting a duplicate recording. Finish floating video or text entry before this handoff.
+Opening Settings, a note, or the notes list while the shortcut is still loading
+cancels the pending recording.
 
 Tap the blue **Recorder** widget to start hands-free audio in place, then tap it
 again to stop and save. It stays on Smart Launcher or your other home screen:
@@ -211,7 +219,13 @@ audio running through typing; **Save** links the text and ends audio, while
 **Skip** ends audio without text. Quick gestures before audio starts can create
 standalone media or text. A small camera preview appears beside or above the mic.
 
+If you hide the floating mic while typing, your draft stays on this device.
+It reopens when the floating mic returns to that project. Saving a note in
+another project leaves the draft intact. **Cancel** or **Skip** discards it.
+
 Drag the small six-dot handle above the circle to move it without recording.
+The handle also offers **Move up**, **Move down**, **Move left**, and **Move right**
+as accessibility actions when there is room in that direction.
 Its position is remembered across closing/reopening and adapted to screen changes.
 Movement stays within bounds that leave space for every swipe target. You can move
 it while audio is locked; moving is unavailable during a held mic gesture, camera
@@ -285,6 +299,18 @@ storage. After installation, select the model in
 **Transcription**. You can delete the original download and extracted copy from
 your Downloads folder once the model is installed.
 
+To free space, select a different model, then tap **Remove** beside the unused
+model and confirm. Fieldnote removes only its installed copy. Your recordings,
+transcripts, downloads and extracted folders are unchanged. Small stays
+available. Wait for any active transcription to finish. A queued recording
+that still needs the model also prevents removal. A completed transcript
+waiting to save to its project no longer needs the model.
+
+After Small has run, **Clear Small cache** can free about 71 MB. Small stays
+available offline. The next recording that uses Small will need space to
+unpack it again and may take longer to transcribe. If storage is too full,
+the recording waits in the transcription queue until space is available.
+
 Full and GigaSpeech need about 2.87 GB and 4.03 GB of space for the installed
 copy, respectively. They require a 64-bit phone with enough free memory to load
 the model. If the selected large model's load is interrupted by process exit,
@@ -318,12 +344,22 @@ position, rename its label, or delete it. A clip supports up to 1,000 markers;
 labels can contain up to 200 characters. Saved-clip marker edits update the
 project index while preserving the audio original.
 
+If Android recreates the marker editor, Fieldnote keeps your label and
+selection with the original clip. If the recording is unavailable, you can
+copy the label or restore the original project and tap **Retry**.
+
 ## Storage and settings
 
 An editable project lives in a folder with `index.json` and `media/` originals.
 Captures and note edits update those files as you work. Choose a storage provider
 that supports creating and renaming files. The folder button beside Settings
 offers **Open storage folder** in a compatible file explorer.
+
+Keep `index.pending.json` with the project. It can contain the newest verified
+save if an update to `index.json` was interrupted. If Fieldnote reports a missing
+or conflicting index, keep both files, make a separate copy of the folder, and
+check that your storage provider has finished syncing. Restore access to the
+original files before choosing **Retry pending saves** or **Finish**.
 
 Tap **Finish** in the top bar, then choose **Finish and close**. Wait for
 captures, pending saves, and transcription to finish. Fieldnote verifies the
@@ -358,7 +394,7 @@ the normal `RECEIVE_BOOT_COMPLETED` permission keeps it scheduled after reboot.
 This uses no network, Google services, or root access.
 
 Fieldnote allows up to 8 GiB per archive, 4 GiB per original, 10,000 archive members,
-and a 32 MiB metadata index. JSON also has ceilings of 64 nesting levels and
+and a 32 MiB UTF-8 metadata index. JSON also has ceilings of 64 nesting levels and
 250,000 tokens, counting property names, values, and container delimiters,
 including unknown metadata. Very complex previously accepted indexes can be
 rejected. A complexity failure preserves the source instead of treating it as
@@ -396,6 +432,30 @@ A provider read error does not trigger replacement of that ZIP from recovery dat
 “Saved” requires finalized media and a verified project update. Wait for queued
 captures to be saved before finishing the project. Very short or interrupted
 captures may fail to produce usable media.
+
+Some older versions kept the folder location with a queued capture but did
+not record the project ID. If you see **Review older saves**, tap it or open
+**Settings → Project storage → Review unsaved captures**. Check the time,
+file type, project name and folder. Tap **Save** only if the capture belongs
+to the open project. **Cancel** keeps it on the phone for later review.
+If the project already holds a matching original and only the pending notice
+remains, **Verify** rechecks the saved file before clearing the notice.
+
+If Fieldnote stopped during a phone recording, reopen its original project and
+choose **Settings → Project storage → Review unsaved captures**. Fieldnote checks
+the audio track and its markers before offering recovery. Choose a recording if
+several are available, then tap **Recover** to queue it for saving. **Cancel**
+leaves the original untouched. The recovered clip may be incomplete. It keeps
+the recorded start time and marks the end time as an estimate based on the
+encoded audio length. Unverified files remain on the phone. This option applies
+only to phone audio with a confirmed start and a matching project.
+
+The same review can offer an interrupted photo or video if Fieldnote can
+read it and match it to the open project. The time shown is when you
+requested the capture. A recovered video may be incomplete. Fieldnote
+estimates its end time from the encoded duration. **Recover** checks the
+file again and saves the original bytes. **Cancel** leaves it for later.
+Files that fail verification stay on the phone.
 
 ## Validation limits
 

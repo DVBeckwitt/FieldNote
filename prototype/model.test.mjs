@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createInitialState, createProject, addCapture, getProject, projectManifest,
-  formatFilename, restoreState,
+  formatFilename, restoreState, readSavedState, keepsCaptures, folderPreview,
 } from './model.js';
 
 const now = new Date('2026-11-05T16:00:00.000Z');
@@ -71,14 +71,72 @@ test('same-millisecond captures have unique names and encode UTC start time', ()
 test('restoration round-trips state and safely recovers from invalid saved data', () => {
   const state = createInitialState(now);
   assert.deepEqual(restoreState(JSON.stringify(state)), state);
+  assert.deepEqual(readSavedState(JSON.stringify(state)), state);
   assert.notEqual(restoreState(state), state);
   for (const invalid of [null, '{bad json', '{}', '{"schemaVersion":99}', { projects: null }]) {
+    assert.equal(readSavedState(invalid), null);
     assert.equal(restoreState(invalid).schemaVersion, 1);
     assert.equal(restoreState(invalid).projects.length, 2);
   }
   const broken = structuredClone(state);
   broken.projects[0].entries[0].media[0].durationMs = -1;
   assert.notEqual(restoreState(broken).projects[0].id, broken.projects[0].id);
+});
+
+test('refresh accepts new captures but detects a concurrent replacement of a project, entry or attachment', () => {
+  const local = createInitialState(now);
+  const next = structuredClone(local);
+  const entryId = getProject(local).entries[0].id;
+  addCapture(next, { kind: 'photo', startedAt: now });
+  addCapture(next, { kind: 'audio', startedAt: now, entryId });
+  createProject(next, { name: 'Observations', now });
+  assert.equal(keepsCaptures(next, local), true);
+  assert.equal(keepsCaptures(local, next), false);
+  const concurrent = structuredClone(local);
+  addCapture(concurrent, { kind: 'audio', startedAt: now, entryId });
+  assert.equal(keepsCaptures(next, concurrent), false);
+  const replacement = structuredClone(local);
+  replacement.projects[0].entries[0].id = 'another-entry';
+  assert.equal(keepsCaptures(replacement, local), false);
+  assert.equal(keepsCaptures(createInitialState(now), local), false);
+});
+
+test('capture and restoration reject malformed media kinds and non-text entry titles', () => {
+  const state = createInitialState(now);
+  assert.throws(() => formatFilename(['audio'], now, 'one'), /Unsupported media kind/);
+  assert.throws(() => addCapture(state, { kind: ['audio'], startedAt: now }), /Unsupported media kind/);
+  assert.equal(getProject(state).entries.length, 3);
+  const entry = getProject(state).entries[0];
+  entry.media[0].kind = ['audio'];
+  assert.equal(readSavedState(state), null);
+  entry.media[0].kind = 'audio';
+  entry.title = { toString: null };
+  assert.equal(readSavedState(state), null);
+});
+
+test('a damaged optional storage label does not lose an otherwise valid notebook', () => {
+  const state = createInitialState(now);
+  const project = getProject(state);
+  const folder = project.storageRoot;
+  project.storageRoot = { invalid: true };
+  for (const input of [state, JSON.stringify(state)]) {
+    const restored = getProject(restoreState(input));
+    assert.equal(restored.storageRoot, folder);
+    assert.equal(restored.id, project.id);
+    assert.deepEqual(restored.entries, project.entries);
+    assert.notEqual(restored.entries[0], project.entries[0]);
+  }
+  assert.deepEqual(project.storageRoot, { invalid: true });
+});
+
+test('a root folder stays consistent with the project path after restoration', () => {
+  const state = emptyState();
+  const root = createProject(state, { name: 'Survey', folder: '/', now });
+  assert.equal(root.folder, '/Survey');
+  assert.equal(root.storageRoot, '/');
+  assert.throws(() => createProject(state, { name: 'Survey', folder: '///', now }), /already/);
+  root.storageRoot = '';
+  assert.equal(getProject(restoreState(JSON.stringify(state))).storageRoot, '/');
 });
 
 test('manifest is portable, preserves links and declares missing simulated binaries', () => {
@@ -92,6 +150,23 @@ test('manifest is portable, preserves links and declares missing simulated binar
   assert.equal(JSON.stringify(manifest).includes('Documents/Fieldnote'), false);
   manifest.entries[0].media[0].metadata.location.status = 'changed';
   assert.equal(project.entries[0].media[0].metadata.location.status, 'simulated');
+});
+
+test('the folder preview counts linked media and keeps the newest four in stable capture order', () => {
+  const state = emptyState();
+  const project = getProject(state);
+  assert.deepEqual(folderPreview(project), { count: 0, recent: [] });
+  for (const [i, minute] of [5, 2, 7, 7, 3, 9, 1, 7, 8].entries()) {
+    addCapture(state, {
+      kind: 'photo', startedAt: new Date(now.getTime() + minute * 60_000),
+      entryId: i % 2 ? project.entries[0].id : null,
+    });
+  }
+  const before = structuredClone(project);
+  const files = project.entries.flatMap(entry => entry.media);
+  const sorted = files.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+  assert.deepEqual(folderPreview(project), { count: files.length, recent: sorted.slice(0, 4) });
+  assert.deepEqual(project, before);
 });
 
 test('invalid times, duplicate folders, and empty names do not mutate state', () => {

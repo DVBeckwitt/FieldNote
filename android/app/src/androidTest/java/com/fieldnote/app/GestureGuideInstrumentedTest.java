@@ -98,6 +98,38 @@ public final class GestureGuideInstrumentedTest {
         }
     }
 
+    @Test public void coveredRecorderKeepsItsRecordingIndicatorWithoutRequestingAnimationFrames() {
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        int[] requests = new int[3];
+        int[] color = new int[2];
+        instrumentation.runOnMainSync(() -> {
+            int size = Math.round(180 * instrumentation.getTargetContext().getResources().getDisplayMetrics().density);
+            MicrophoneView mic = new MicrophoneView(instrumentation.getTargetContext(), false, Color.BLUE, Color.RED, null) {
+                @Override public void postInvalidateOnAnimation() { requests[0]++; }
+            };
+            mic.layout(0, 0, size, size);
+            Bitmap frame = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            try {
+                Canvas canvas = new Canvas(frame);
+                mic.draw(canvas);
+                color[0] = frame.getPixel(size / 4, size / 2);
+                mic.setCaptureState(true, true);
+                mic.setPulseEnabled(false);
+                mic.draw(canvas);
+                color[1] = frame.getPixel(size / 4, size / 2);
+                requests[1] = requests[0];
+                mic.setPulseEnabled(true);
+                mic.draw(canvas);
+                requests[2] = android.animation.ValueAnimator.areAnimatorsEnabled() ? 1 : 0;
+                mic.setCaptureState(false, false);
+                mic.draw(canvas);
+            } finally { frame.recycle(); }
+        });
+        assertNotEquals("Recording remains visually distinct under the editor", color[0], color[1]);
+        assertEquals("Covered and idle states need no animation", 0, requests[1]);
+        assertEquals("Only the visible recording should animate, respecting the device setting", requests[2], requests[0]);
+    }
+
     private static Bitmap drawFrame(GestureGuideView guide, int size) {
         Bitmap frame = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
         guide.draw(new Canvas(frame));

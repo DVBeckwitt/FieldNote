@@ -1,6 +1,10 @@
 <resources>
     <item type="id" name="record_button" />
     <item type="id" name="floating_move_handle" />
+    <item type="id" name="floating_move_up" />
+    <item type="id" name="floating_move_down" />
+    <item type="id" name="floating_move_left" />
+    <item type="id" name="floating_move_right" />
     <item type="id" name="add_record_shortcut" />
     <item type="id" name="add_floating_shortcut" />
     <item type="id" name="record_status" />
@@ -15,6 +19,8 @@
     <item type="id" name="entry_list" />
     <item type="id" name="settings_button" />
     <item type="id" name="settings_recording" />
+    <item type="id" name="settings_storage" />
+    <item type="id" name="review_unsaved_captures" />
     <item type="id" name="settings_transcription" />
     <item type="id" name="settings_appearance" />
     <item type="id" name="dark_mode_switch" />
@@ -30,6 +36,7 @@
     <item type="id" name="note_title_input" />
     <item type="id" name="note_text_input" />
     <item type="id" name="note_save" />
+    <item type="id" name="confirm_draft_copy" />
     <item type="id" name="note_tags_input" />
     <item type="id" name="notes_search" />
     <item type="id" name="markers_filter" />

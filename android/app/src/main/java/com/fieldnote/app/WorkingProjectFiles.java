@@ -7,17 +7,19 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /** Uncompressed project storage. ProjectStore serializes mutations and supplies SAF access. */
 final class WorkingProjectFiles {
@@ -34,7 +36,7 @@ final class WorkingProjectFiles {
 
     Uri create(Uri parentTree, String name, JSONObject index, ProjectArchive.MediaSource source)
             throws IOException, JSONException {
-        byte[] encoded = encode(index);
+        byte[] encoded = prepare(index).bytes;
         Uri parent = store.directoryUri(parentTree);
         Set<String> names = new HashSet<>();
         for (String child : store.children(parent).keySet()) names.add(folded(child));
@@ -63,19 +65,40 @@ final class WorkingProjectFiles {
     }
 
     JSONObject read(Uri directory) throws IOException, JSONException {
-        return readSlots(store.children(store.directoryUri(directory))).latest().index;
+        return readCopy(directory).index;
     }
 
-    void verifyForClose(Uri directory, JSONObject expected) throws IOException, JSONException {
+    IndexCopy readCopy(Uri directory) throws IOException, JSONException {
+        return readCopy(directory, null);
+    }
+
+    IndexCopy readCopy(Uri directory, ProjectStore.VerifiedView displayed) throws IOException, JSONException {
         Uri project = store.directoryUri(directory);
-        Map<String, ProjectStore.Document> children = store.children(project);
-        IndexSlots slots = readSlots(children);
+        return readSlots(project, store.children(project), null, displayed).latest();
+    }
+
+    IndexCopy recheckCopy(Uri directory, IndexCopy expected) throws IOException, JSONException {
+        Uri project = store.directoryUri(directory);
+        return readSlots(project, store.children(project), expected, null).latest();
+    }
+
+    IndexCopy readForRetry(Uri directory, ProjectStore.EditBase base, IndexCopy edit) throws IOException, JSONException {
+        Uri project = store.directoryUri(directory);
+        IndexSlots slots = readSlots(project, store.children(project), null, null, edit);
         IndexCopy latest = slots.latest();
-        if (!latest.index.toString().equals(expected.toString())) {
-            throw new IOException("The project changed while finishing. Review the project and try again.");
+        IndexCopy older = latest == slots.pending ? slots.canonical : slots.pending;
+        // Older journals can predate the interrupted-write record. A matching
+        // new revision does not establish that its other copy is safe to replace.
+        if (older != null && older != latest && latest.index.optLong("revision") == edit.index.optLong("revision")
+                && !base.matches(older)) {
+            throw new IOException("The other project index changed during the pending edit. Both copies were preserved.");
         }
-        Map<String, ProjectStore.Document> originals = store.children(mediaDirectory(directory));
-        JSONArray entries = latest.index.getJSONArray("entries");
+        return latest;
+    }
+
+    void verifyForClose(Uri directory, IndexCopy expected) throws IOException, JSONException {
+        Map<String, ProjectStore.Document> originals = mediaFiles(directory);
+        JSONArray entries = expected.index.getJSONArray("entries");
         for (int i = 0; i < entries.length(); i++) {
             JSONArray media = entries.getJSONObject(i).getJSONArray("media");
             for (int j = 0; j < media.length(); j++) {
@@ -89,21 +112,33 @@ final class WorkingProjectFiles {
                 }
             }
         }
+        Uri project = store.directoryUri(directory);
+        Map<String, ProjectStore.Document> children = store.children(project);
+        IndexSlots slots = readSlots(project, children, expected, null);
+        IndexCopy latest = slots.latest();
+        if (latest != expected)
+            throw new IOException("The project changed while finishing. Review the project and try again.");
         // The folder's main index must be current when opened outside Fieldnote.
         if (slots.canonical != latest) {
             Uri canonical = fileOrCreate(project, children, INDEX, "application/json");
             writeVerifiedIndex(canonical, latest.bytes);
+            store.confirmMirror(project);
         }
     }
 
-    void writeIndex(Uri directory, JSONObject next) throws IOException, JSONException {
-        byte[] encoded = encode(next);
+    void writeIndex(Uri directory, IndexCopy previous, IndexCopy next) throws IOException, JSONException {
         Uri project = store.directoryUri(directory);
         Map<String, ProjectStore.Document> children = store.children(project);
-        IndexSlots slots = readSlots(children);
-        IndexCopy latest = slots.latest();
-        if (!latest.index.getString("id").equals(next.getString("id"))
-                || latest.index.optLong("revision") + 1 != next.optLong("revision")) {
+        IndexSlots slots = readSlots(project, children, previous, null, next);
+        if (slots.latest() != previous)
+            throw new IOException("The working project changed while preparing the save. Open it again and retry.");
+        writeNext(project, children, slots, previous, next);
+    }
+
+    private void writeNext(Uri project, Map<String, ProjectStore.Document> children, IndexSlots slots,
+                           IndexCopy latest, IndexCopy next) throws IOException, JSONException {
+        if (!latest.index.getString("id").equals(next.index.getString("id"))
+                || latest.index.optLong("revision") + 1 != next.index.optLong("revision")) {
             throw new IOException("The working project changed while preparing the save. Open it again and retry.");
         }
 
@@ -111,46 +146,104 @@ final class WorkingProjectFiles {
         if (slots.canonical != latest) {
             // Never truncate the sole verified copy of the latest committed revision.
             writeVerifiedIndex(canonical, latest.bytes);
+            store.confirmMirror(project);
         }
         Uri pending = fileOrCreate(project, children, PENDING_INDEX, "application/json");
-        writeVerifiedIndex(pending, encoded);
+        byte[] observed = null;
+        boolean mirroring = false;
         try {
-            writeVerifiedIndex(canonical, encoded);
-        } catch (InterruptedIOException interrupted) {
-            throw interrupted;
-        } catch (IOException mirrorFailure) {
-            // The pending copy is already durable. The next update will repair the
-            // canonical index before replacing the pending revision.
+            writeIndexBytes(pending, next.bytes);
+            observed = ProjectStore.readBytes(store.openInput(pending), next.bytes);
+            if (observed != next.bytes) throw new IOException("The storage provider did not preserve the complete project index.");
+            Map<String, ProjectStore.Document> published = store.children(project);
+            if (!sameFile(published.get(PENDING_INDEX), pending) || !sameFile(published.get(INDEX), canonical)
+                    || !ProjectStore.matchesBytes(store.openInput(canonical), latest.bytes)) {
+                throw new IOException("The project changed outside Fieldnote while saving. Both index copies were preserved.");
+            }
+            mirroring = true;
+            writeVerifiedIndex(canonical, next.bytes);
+        } catch (IOException | RuntimeException failure) {
+            boolean interrupted = Thread.interrupted();
+            try {
+                if (observed == null) {
+                    long size = -1;
+                    try { size = store.reportedSize(pending); }
+                    catch (RuntimeException unavailable) { failure.addSuppressed(unavailable); }
+                    if (size < next.bytes.length) {
+                        try { observed = ProjectStore.readBytes(store.openInput(pending), next.bytes); }
+                        catch (IOException | RuntimeException unavailable) { failure.addSuppressed(unavailable); }
+                    }
+                }
+                store.rememberUnconfirmedIndex(project, latest.bytes, next.bytes, mirroring,
+                        isPartialCopy(observed, next.bytes) ? observed : null);
+            } catch (IOException | RuntimeException recording) {
+                failure.addSuppressed(recording);
+                throw failure;
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
+            // A verified pending copy can repair a failed mirror on the next save.
+            if (!mirroring || interrupted || !(failure instanceof IOException) || failure instanceof InterruptedIOException) throw failure;
+            return;
         }
+        store.confirmMirror(project);
     }
 
-    void addOriginal(Uri directory, JSONObject media, InputStream source) throws IOException, JSONException {
+    void addOriginal(Uri directory, JSONObject media, File source, UUID stagingId) throws IOException, JSONException {
         String filename = ProjectStore.mediaFilename(media.getString("path"));
         ProjectStore.Digest expected = fingerprint(media);
         Uri originals = mediaDirectory(directory);
         Map<String, ProjectStore.Document> children = store.children(originals);
         ProjectStore.Document existing = children.get(filename);
         if (existing != null) {
-            if (!existing.isDirectory() && expected.equals(ProjectStore.digest(store.openInput(existing.uri)))) return;
+            if (!existing.isDirectory() && expected.equals(ProjectStore.digest(store.openInput(existing.uri), expected.bytes))) return;
             throw new IOException("A different original already uses this filename. Both originals were preserved.");
         }
 
-        String stagedName = filename + ".pending";
-        if (children.containsKey(stagedName) && hasIndexedPath(read(directory), "media/" + stagedName)) {
-            throw new IOException("An indexed original already uses the pending filename. Both originals were preserved.");
+        String stagedName = stagingId + ".pending";
+        ProjectStore.Document retained = children.get(stagedName);
+        Uri staged = null;
+        Uri published;
+        try {
+            if (retained != null) {
+                if (retained.isDirectory() || !expected.equals(ProjectStore.digest(store.openInput(retained.uri), expected.bytes))) {
+                    throw new IOException("A different temporary copy was preserved. Move " + stagedName + " out of media before retrying.");
+                }
+                if (hasIndexedPath(read(directory), "media/" + stagedName)) {
+                    throw new IOException("An indexed original already uses the pending filename. Both originals were preserved.");
+                }
+                staged = retained.uri;
+            } else {
+                try (InputStream input = new FileInputStream(source)) {
+                    staged = createNamed(originals, BINARY, stagedName);
+                    writeOriginal(staged, input, expected);
+                }
+            }
+            published = store.renameDocument(staged, filename);
+        } catch (IOException failed) {
+            if (retained == null && staged != null && source.isFile()) {
+                try { store.discardStagedCopy(staged, stagedName); }
+                catch (IOException cleanup) { failed.addSuppressed(cleanup); }
+            }
+            throw failed;
         }
-        Uri staged = fileOrCreate(originals, children, stagedName, BINARY);
-        writeOriginal(staged, source, expected);
-        Uri published = store.renameDocument(staged, filename);
         if (!filename.equals(store.document(published).name)
-                || !expected.equals(ProjectStore.digest(store.openInput(published)))) {
+                || !expected.equals(ProjectStore.digest(store.openInput(published), expected.bytes))) {
             throw new IOException("The storage provider did not preserve the finalized original.");
         }
     }
 
     Uri mediaUri(Uri directory, String path) throws IOException {
         String filename = ProjectStore.mediaFilename(path);
-        ProjectStore.Document file = store.children(mediaDirectory(directory)).get(filename);
+        return originalUri(mediaFiles(directory), filename);
+    }
+
+    Map<String, ProjectStore.Document> mediaFiles(Uri directory) throws IOException {
+        return store.children(mediaDirectory(directory));
+    }
+
+    static Uri originalUri(Map<String, ProjectStore.Document> files, String filename) throws IOException {
+        ProjectStore.Document file = files.get(filename);
         if (file == null || file.isDirectory()) throw new IOException("The original media file is missing: " + filename);
         return file.uri;
     }
@@ -177,41 +270,88 @@ final class WorkingProjectFiles {
         return existing.uri;
     }
 
-    private IndexSlots readSlots(Map<String, ProjectStore.Document> children) throws IOException {
-        return new IndexSlots(readIndex(children.get(INDEX)), readIndex(children.get(PENDING_INDEX)));
+    private static boolean sameFile(ProjectStore.Document document, Uri expected) {
+        return document != null && !document.isDirectory() && expected.equals(document.uri);
     }
 
-    private IndexCopy readIndex(ProjectStore.Document file) throws IOException {
+    private IndexSlots readSlots(Uri project, Map<String, ProjectStore.Document> children, IndexCopy expected,
+                                 ProjectStore.VerifiedView displayed) throws IOException {
+        return readSlots(project, children, expected, displayed, null);
+    }
+
+    private IndexSlots readSlots(Uri project, Map<String, ProjectStore.Document> children, IndexCopy expected,
+                                 ProjectStore.VerifiedView displayed, IndexCopy staged) throws IOException {
+        byte[] current = readIndexBytes(children.get(INDEX), expected == null ? null : expected.bytes);
+        byte[] second = readIndexBytes(children.get(PENDING_INDEX), expected == null ? current : expected.bytes);
+        IndexCopy canonical = parseIndex(current, second, expected, displayed, null);
+        IndexCopy pending = second != null && store.isInterruptedIndex(project, second) ? null
+                : parseIndex(second, current, expected == null ? canonical : expected, displayed, staged);
+        boolean newerPending = canonical != null && pending != null
+                && pending.index.optLong("revision") > canonical.index.optLong("revision");
+        store.checkUnconfirmedIndex(project, current, pending == null ? null : pending.bytes, newerPending);
+        return new IndexSlots(canonical, pending);
+    }
+
+    private byte[] readIndexBytes(ProjectStore.Document file, byte[] reference) throws IOException {
         if (file == null) return null;
         if (file.isDirectory()) throw new IOException("A folder is using a reserved project index filename.");
         // A provider read failure is not proof of a truncated copy. In particular, it
         // must never authorize replacing an inaccessible, potentially newer revision.
-        byte[] bytes = ProjectStore.readBytes(store.openInput(file.uri));
+        return ProjectStore.readBytes(store.openInput(file.uri), reference);
+    }
+
+    static boolean isPartialCopy(byte[] bytes, byte[] other) {
+        if (bytes == null || other == null || bytes.length >= other.length) return false;
+        for (int i = 0; i < bytes.length; i++) if (bytes[i] != other[i]) return false;
+        return true;
+    }
+
+    private IndexCopy parseIndex(byte[] bytes, byte[] other, IndexCopy verified,
+                                 ProjectStore.VerifiedView displayed, IndexCopy staged) throws IOException {
+        if (bytes == null) return null;
+        if (verified != null && bytes == verified.bytes) return verified;
+        if (displayed != null && displayed.matches(bytes)) return new IndexCopy(displayed.index, bytes);
         try {
-            JSONObject index = ProjectJson.parseObject(new String(bytes, StandardCharsets.UTF_8));
+            JSONObject index = ProjectJson.parseObject(bytes);
             store.validateIndex(index);
             return new IndexCopy(index, bytes);
-        } catch (ProjectJson.LimitExceededException | InterruptedIOException unavailable) {
+        } catch (ProjectJson.UnsupportedDocumentException unsupported) {
+            if (isPartialCopy(bytes, other) || (staged != null && isPartialCopy(bytes, staged.bytes))) return null;
+            throw unsupported;
+        } catch (InterruptedIOException unavailable) {
             throw unavailable;
         } catch (IOException | JSONException invalid) {
             return null;
         }
     }
 
-    byte[] encode(JSONObject index) throws IOException, JSONException {
+    IndexCopy prepare(JSONObject index) throws IOException, JSONException {
         store.validateIndex(index);
         ProjectArchive.validatePortableIndex(index);
-        String json = index.toString();
-        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        JSONObject snapshot = ProjectJson.copyObject(index);
+        String json = snapshot.toString();
+        if (json == null) throw new JSONException("The project index could not be encoded.");
+        byte[] bytes = ProjectJson.encode(json);
         if (bytes.length > INDEX_LIMIT) throw new ProjectJson.LimitExceededException("The project index exceeds the 32 MiB limit.");
         // Enforce the reader's structural limits before touching either copy.
-        ProjectJson.parseObject(json);
-        return bytes;
+        ProjectJson.validateStructure(json);
+        return new IndexCopy(snapshot, bytes);
+    }
+
+    IndexCopy recoverEdit(byte[] bytes) throws IOException, JSONException {
+        JSONObject index = ProjectJson.parseObject(bytes);
+        store.validateIndex(index);
+        ProjectArchive.validatePortableIndex(index);
+        return new IndexCopy(index, bytes);
+    }
+
+    private void writeIndexBytes(Uri target, byte[] expected) throws IOException {
+        try (OutputStream output = store.openOutput(target)) { output.write(expected); }
     }
 
     private void writeVerifiedIndex(Uri target, byte[] expected) throws IOException {
-        try (OutputStream output = store.openOutput(target)) { output.write(expected); }
-        if (!Arrays.equals(expected, ProjectStore.readBytes(store.openInput(target)))) {
+        writeIndexBytes(target, expected);
+        if (!ProjectStore.matchesBytes(store.openInput(target), expected)) {
             throw new IOException("The storage provider did not preserve the complete project index.");
         }
     }
@@ -220,7 +360,7 @@ final class WorkingProjectFiles {
         try (OutputStream output = store.openOutput(target)) {
             ProjectStore.transferBounded(source, output, expected.bytes);
         }
-        if (!expected.equals(ProjectStore.digest(store.openInput(target)))) {
+        if (!expected.equals(ProjectStore.digest(store.openInput(target), expected.bytes))) {
             throw new IOException("The copied original did not match its expected length and checksum.");
         }
     }
@@ -235,11 +375,12 @@ final class WorkingProjectFiles {
     }
 
     private static boolean hasIndexedPath(JSONObject index, String path) throws JSONException {
+        String expected = folded(path);
         JSONArray entries = index.getJSONArray("entries");
         for (int i = 0; i < entries.length(); i++) {
             JSONArray media = entries.getJSONObject(i).getJSONArray("media");
             for (int j = 0; j < media.length(); j++) {
-                if (folded(path).equals(folded(media.getJSONObject(j).getString("path")))) return true;
+                if (expected.equals(folded(media.getJSONObject(j).getString("path")))) return true;
             }
         }
         return false;
@@ -249,11 +390,11 @@ final class WorkingProjectFiles {
         return Normalizer.normalize(name, Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
     }
 
-    private static final class IndexCopy {
+    static final class IndexCopy {
         final JSONObject index;
         final byte[] bytes;
 
-        IndexCopy(JSONObject index, byte[] bytes) {
+        private IndexCopy(JSONObject index, byte[] bytes) {
             this.index = index;
             this.bytes = bytes;
         }
@@ -271,7 +412,7 @@ final class WorkingProjectFiles {
         IndexCopy latest() throws IOException, JSONException {
             if (canonical == null && pending == null) throw new IOException("The folder has no readable Fieldnote project index.");
             if (canonical == null) return pending;
-            if (pending == null) return canonical;
+            if (pending == null || canonical == pending) return canonical;
             long currentRevision = canonical.index.optLong("revision");
             long pendingRevision = pending.index.optLong("revision");
             if (!canonical.index.getString("id").equals(pending.index.getString("id"))

@@ -48,9 +48,9 @@ public final class TranscriptViewerInstrumentedTest {
                     assertEquals("Transcription couldn’t finish. The audio is saved.",
                             transcript(viewer, "failed").getText().toString());
 
-                    viewer.refreshTranscripts(otherProject, completed);
+                    viewer.refreshAnnotations(otherProject, completed);
                     assertEquals("Waiting for transcription…", firstText.getText().toString());
-                    viewer.refreshTranscripts(project, completed);
+                    viewer.refreshAnnotations(project, completed);
                     assertSame(play, first.findViewById(EntryViewer.AUDIO_PLAY_ID));
                     assertEquals(TRANSCRIPT, firstText.getText().toString());
                     assertTrue(firstText.isTextSelectable());

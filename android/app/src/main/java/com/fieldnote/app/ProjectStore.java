@@ -10,13 +10,14 @@ import android.provider.DocumentsContract;
 import android.util.AtomicFile;
 import android.util.JsonReader;
 import android.util.JsonToken;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileFilter;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -24,15 +25,16 @@ import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.io.StringReader;
-import java.nio.charset.StandardCharsets;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,6 +42,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 import java.util.zip.ZipFile;
 
 /**
@@ -51,10 +56,15 @@ import java.util.zip.ZipFile;
  * Unfinished or invalid recordings are retained without claiming that they were saved.
  */
 public final class ProjectStore {
+    // A host can be recreated between Save and the storage lock. Keep edits in
+    // submission order even when the new editor is ready before the old write.
+    static final Executor EDITS = Executors.newSingleThreadExecutor();
     private static final Object LOCK = new Object();
     private static final Object CAPTURE_LOCK = new Object();
     private static final Object CACHE_LOCK = new Object();
+    private static CachedRevision lastCacheRead;
     private static final Object PREF_LOCK = new Object();
+    private static File checkedArchiveWorkDirectory;
     private static volatile long publishedGeneration;
     private static final long MAX_ARCHIVE_BYTES = 8L * 1024 * 1024 * 1024;
     private static final String INDEX = "index.json";
@@ -62,14 +72,24 @@ public final class ProjectStore {
     private static final String PENDING_INDEX = "index.pending.json";
     private static final String LAST_CREATED_PROJECT = "last-created-project";
     private static final String WORKING = "working-project:";
+    private static final String WORKING_ID = "working-project-id:";
+    private static final String WORKING_NAME = "working-project-name:";
+    private static final String MIRROR_BASE = "unconfirmed-index-base:";
+    private static final String MIRROR_NEXT = "unconfirmed-index-next:";
+    private static final String MIRROR_VERIFIED = "unconfirmed-index-verified:";
+    private static final String MIRROR_PARTIAL = "unconfirmed-index-partial:";
+    private static final String STALE_CACHE = "stale-project-cache:";
+    private static final int MAX_PROJECT_NAME = 100;
     private static final String CLOSED = "closed-project:";
     private static final String EDITABLE_COPY = "editable-copy:";
+    private static final String IMPORTED_ID = "imported-project-id:";
     private static final String ADOPTED_PUBLICATION = "adopted-archive-publication:";
     private static final String WORKING_FLOW = "working-project-flow";
     private static final Set<String> ACTIVE_CAPTURES = new HashSet<>();
     private static Uri finishingProject;
     private static Uri receivingWatchProject;
     private static final int JSON_LIMIT = 32 * 1024 * 1024;
+    private static final int JSON_BLOCK = 16 * 1024;
     private static final DateTimeFormatter FILE_STAMP = DateTimeFormatter
             .ofPattern("yyyyMMdd'T'HHmmss.SSS'Z'", Locale.US).withZone(ZoneOffset.UTC);
     private final ContentResolver resolver;
@@ -107,7 +127,7 @@ public final class ProjectStore {
                 Uri directory = workingFiles.create(parent, clean, index, path -> {
                     throw new IOException("An empty project has no originals.");
                 });
-                registerWorkingProject(directory, parent, null, true, null);
+                registerWorkingProject(directory, index, parent, null, true, null);
                 cacheVerifiedProject(directory, index);
                 return directory;
             } catch (JSONException failure) { throw problem("Could not create the project folder", failure); }
@@ -118,10 +138,12 @@ public final class ProjectStore {
     public Uri importWorkingProject(Uri source, Uri parent) throws IOException {
         synchronized (LOCK) {
             if (source == null) throw new IOException("Choose a project to import.");
+            clearInterruptedArchiveWork();
             Uri journalSource = bookmarkedImportSource(source);
             Uri existing = preferenceUri(EDITABLE_COPY + journalSource);
             if (isWorkingProject(existing)) {
-                try { queueProjectTranscripts(existing, readProject(existing)); }
+                String expected = preferences.getString(IMPORTED_ID + journalSource, null);
+                try { queueProjectTranscripts(existing, readWorkingIndex(existing, null, expected).index); }
                 catch (JSONException failure) { throw problem("Could not open the imported project", failure); }
                 setCurrentProject(existing);
                 return existing;
@@ -155,11 +177,16 @@ public final class ProjectStore {
                 }
                 // A copied project may contain a pending transcript from an earlier app
                 // session or a manually copied working snapshot.
-                registerWorkingProject(directory, parent, journalSource, false, adoptPublication ? archive.sha256 : null);
+                registerWorkingProject(directory, index, parent, journalSource, false, adoptPublication ? archive.sha256 : null);
                 if (adoptPublication) clearAdoptedPublication(journalSource, publication);
                 queueProjectTranscripts(directory, index);
                 cacheVerifiedProject(directory, index);
-                if (!isArchiveFixture(source) && retryablePendingCount() > 0) ProjectPublisher.retry(appContext);
+                if (!isArchiveFixture(source)) {
+                    boolean retry;
+                    try { retry = retryablePendingCount() > 0; }
+                    catch (UncheckedIOException unavailable) { retry = true; }
+                    if (retry) ProjectPublisher.retry(appContext);
+                }
                 return directory;
             } catch (JSONException failure) { throw problem("Could not import this project", failure); }
             finally { if (archive != null) deleteWorkFile(archive.file); }
@@ -201,8 +228,95 @@ public final class ProjectStore {
         return project != null && preferences.contains(WORKING + project);
     }
 
+    String knownProjectId(Uri project) {
+        return preferences.getString(WORKING_ID + project, null);
+    }
+
+    private String knownProjectName(Uri project) {
+        return preferences.getString(WORKING_NAME + project, null);
+    }
+
+    record ProjectLabel(String id, String name) {}
+
+    ProjectLabel knownProjectLabel(Uri project) {
+        var saved = preferences.getAll();
+        Object id = saved.get(WORKING_ID + project);
+        Object name = saved.get(WORKING_NAME + project);
+        return new ProjectLabel(id instanceof String value && !value.trim().isEmpty() ? value : null,
+                name instanceof String label && !label.isEmpty() ? label : null);
+    }
+
+    String projectListName(Uri project) throws IOException {
+        if (isWorkingProject(project)) {
+            String name = knownProjectName(project);
+            if (name != null) return name;
+        }
+        JSONObject cached = readCachedProject(project);
+        return (cached == null ? readProject(project) : cached).optString("name", "Project");
+    }
+
+    private void rememberWorkingIndex(Uri project, JSONObject index) {
+        String id = index.optString("id");
+        String name = index.optString("name");
+        if (name.isEmpty() || name.length() > MAX_PROJECT_NAME) name = null;
+        if (id.equals(knownProjectId(project)) && java.util.Objects.equals(name, knownProjectName(project)))
+            return;
+        preferences.edit().putString(WORKING_ID + project, id).putString(WORKING_NAME + project, name).apply();
+    }
+
+    // An external editor need not increment the revision. Keep the previous and
+    // attempted byte identities until the main index is known to be current.
+    void rememberUnconfirmedIndex(Uri project, byte[] previous, byte[] next, boolean verified, byte[] partial)
+            throws IOException {
+        if (!preferences.edit().putString(MIRROR_BASE + project, digestBytes(previous))
+                .putString(MIRROR_NEXT + project, digestBytes(next))
+                .putBoolean(MIRROR_VERIFIED + project, verified)
+                .putString(MIRROR_PARTIAL + project, partial == null ? null : digestBytes(partial)).commit())
+            throw new IOException("The interrupted save could not be recorded on this phone.");
+    }
+
+    private SharedPreferences.Editor clearMirrorRecord(SharedPreferences.Editor edit, Uri project) {
+        return edit.remove(MIRROR_BASE + project).remove(MIRROR_NEXT + project)
+                .remove(MIRROR_VERIFIED + project).remove(MIRROR_PARTIAL + project);
+    }
+
+    void confirmMirror(Uri project) throws IOException {
+        if (preferences.contains(MIRROR_NEXT + project) && !clearMirrorRecord(preferences.edit(), project).commit())
+            throw new IOException("The index was repaired, but Fieldnote could not record the repair.");
+    }
+
+    void checkUnconfirmedIndex(Uri project, byte[] current, byte[] pending, boolean newerPending) throws IOException {
+        String next = preferences.getString(MIRROR_NEXT + project, null);
+        if (next == null) return;
+        String base = preferences.getString(MIRROR_BASE + project, null);
+        String main = current == null ? null : digestBytes(current);
+        if (next.equals(main) || (current != null && Arrays.equals(current, pending) && !main.equals(base))) {
+            confirmMirror(project);
+            return;
+        }
+        boolean verified = preferences.getBoolean(MIRROR_VERIFIED + project, false);
+        if (pending == null || !next.equals(digestBytes(pending))) {
+            if (verified && !(newerPending && main.equals(base)))
+                throw new IOException("The most recent saved index is unavailable. Restore access to index.pending.json before continuing.");
+            return;
+        }
+        if (current != null && !main.equals(base) && !WorkingProjectFiles.isPartialCopy(current, pending))
+            throw new IOException("The project changed outside Fieldnote during a save. Both index copies were preserved. Restore the original index.json before retrying.");
+        if (!verified && !preferences.edit().putBoolean(MIRROR_VERIFIED + project, true).commit())
+            throw new IOException("Fieldnote could not record the verified second index.");
+    }
+
+    boolean isInterruptedIndex(Uri project, byte[] bytes) throws IOException {
+        String partial = preferences.getString(MIRROR_PARTIAL + project, null);
+        return partial != null && partial.equals(digestBytes(bytes));
+    }
+
     /** Verifies and closes the project in place, keeping its folder available to reopen. */
     public Uri finishWorkingProject(Uri project) throws IOException {
+        return finishWorkingProject(project, knownProjectId(project));
+    }
+
+    Uri finishWorkingProject(Uri project, String expectedProjectId) throws IOException {
         synchronized (LOCK) {
             if (project == null) throw new IOException("Open a project before finishing it.");
             if (!isWorkingProject(project)) throw new IOException("Open an editable project before finishing it.");
@@ -213,9 +327,10 @@ public final class ProjectStore {
                 finishingProject = project;
             }
             try {
-                completeWorkingEdit(project);
-                JSONObject index = workingFiles.read(project);
-                if (queueProjectTranscripts(project, index)) {
+                completeWorkingEdit(project, expectedProjectId);
+                WorkingProjectFiles.IndexCopy index = workingFiles.readCopy(project);
+                requireFinishIdentity(index.index, expectedProjectId);
+                if (queueProjectTranscripts(project, index.index)) {
                     throw new IOException("Wait for audio transcription to finish, then try again.");
                 }
                 workingFiles.verifyForClose(project, index);
@@ -231,16 +346,26 @@ public final class ProjectStore {
         }
     }
 
-    private void registerWorkingProject(Uri directory, Uri parent, Uri source, boolean created,
-                                        String adoptedPublication) throws IOException {
+    private static void requireFinishIdentity(JSONObject index, String projectId) throws IOException {
+        if (projectId != null && !projectId.equals(index.optString("id")))
+            throw new IOException("This folder contains a different project. Restore the original project before finishing.");
+    }
+
+    private void registerWorkingProject(Uri directory, JSONObject index, Uri parent, Uri source, boolean created,
+                                        String adoptedPublication) throws IOException, JSONException {
         synchronized (PREF_LOCK) {
             JSONArray bookmarks = new JSONArray();
             for (Uri saved : projects()) if (!directory.equals(saved)) bookmarks.put(saved.toString());
             bookmarks.put(directory.toString());
             SharedPreferences.Editor edit = preferences.edit().putString("projects", bookmarks.toString())
                     .putBoolean(WORKING_FLOW, true).putString(WORKING + directory, parent.toString())
+                    .remove(CLOSED + directory)
+                    .putString(WORKING_ID + directory, index.getString("id"))
+                    .putString(WORKING_NAME + directory, index.getString("name"))
                     .putString("current-project", directory.toString());
-            if (source != null) edit.putString(EDITABLE_COPY + source, directory.toString());
+            clearMirrorRecord(edit, directory);
+            if (source != null) edit.putString(EDITABLE_COPY + source, directory.toString())
+                    .putString(IMPORTED_ID + source, index.getString("id"));
             if (adoptedPublication != null) edit.putString(ADOPTED_PUBLICATION + source, adoptedPublication);
             Uri last = preferenceUri(LAST_CREATED_PROJECT);
             if (created || !isWorkingProject(last)) {
@@ -336,12 +461,45 @@ public final class ProjectStore {
         }
     }
 
+    /** Only the Activity's read-only view may be reused. Editors always get a new index. */
+    static final class VerifiedView {
+        final JSONObject index;
+        private final Uri project;
+        private final String digest;
+
+        private VerifiedView(Uri project, WorkingProjectFiles.IndexCopy verified) throws IOException {
+            this.project = project;
+            index = verified.index;
+            digest = digestBytes(verified.bytes);
+        }
+
+        boolean matches(byte[] bytes) throws IOException {
+            return digest.equals(digestBytes(bytes));
+        }
+    }
+
+    VerifiedView refreshWorkingView(Uri project, VerifiedView displayed) throws IOException {
+        synchronized (LOCK) {
+            if (!isWorkingProject(project)) throw new IOException("Open an editable project in Fieldnote first.");
+            if (displayed != null && !project.equals(displayed.project)) displayed = null;
+            WorkingProjectFiles.IndexCopy verified = readWorkingIndex(project, displayed, null);
+            return displayed != null && verified.index == displayed.index ? displayed : new VerifiedView(project, verified);
+        }
+    }
+
+    private WorkingProjectFiles.IndexCopy readWorkingIndex(Uri project, VerifiedView displayed, String importedId) throws IOException {
+        try {
+            WorkingProjectFiles.IndexCopy verified = workingFiles.readCopy(project, displayed);
+            verifyImportedProject(importedId, verified.index);
+            rememberWorkingIndex(project, verified.index);
+            cacheVerifiedProject(project, verified.bytes);
+            return verified;
+        } catch (JSONException failure) { throw problem("The editable project contains an invalid index", failure); }
+    }
+
     public JSONObject readProject(Uri projectUri) throws IOException {
         synchronized (LOCK) {
-            if (isWorkingProject(projectUri)) {
-                try { return readWorkingIndex(projectUri); }
-                catch (JSONException failure) { throw problem("The editable project contains an invalid index", failure); }
-            }
+            if (isWorkingProject(projectUri)) return readWorkingIndex(projectUri, null, null).index;
             if (!isArchive(projectUri)) return readLegacyProject(projectUri);
             ProjectArchive.Verified archive = readArchive(projectUri, true);
             try {
@@ -369,7 +527,7 @@ public final class ProjectStore {
                         if (best == null || candidate.optLong("revision", 0) > best.optLong("revision", 0)) {
                             best = candidate;
                         }
-                    } catch (ProjectJson.LimitExceededException unsupported) {
+                    } catch (ProjectJson.UnsupportedDocumentException unsupported) {
                         // Unsupported complexity is not corruption: selecting an older
                         // index could silently omit this candidate's data during migration.
                         throw unsupported;
@@ -484,7 +642,7 @@ public final class ProjectStore {
 
     /** Caller holds LOCK. Discovery must never repair or rewrite a bookmarked project. */
     private Instant projectCreationTime(Uri project) throws IOException, JSONException {
-        if (isWorkingProject(project)) return Instant.parse(readWorkingIndex(project).getString("createdAt"));
+        if (isWorkingProject(project)) return Instant.parse(workingFiles.read(project).getString("createdAt"));
         if (!isArchive(project)) return Instant.parse(readLegacyProject(project).getString("createdAt"));
         ProjectArchive.Verified archive = readArchive(project, false);
         try { return Instant.parse(archive.index.getString("createdAt")); }
@@ -512,6 +670,28 @@ public final class ProjectStore {
         synchronized (PREF_LOCK) { setPreferenceUri("default-folder", folderUri); }
     }
 
+    /** One folder listing per group of controls opened together. Later loads see provider changes. */
+    final class MediaBatch {
+        private final Uri project;
+        private Map<String, Document> originals;
+        private IOException listingFailure;
+
+        MediaBatch(Uri project) { this.project = project; }
+
+        Uri resolve(String path) throws IOException {
+            synchronized (LOCK) {
+                if (!isWorkingProject(project)) return mediaUri(project, path);
+                String filename = mediaFilename(path);
+                if (listingFailure != null) throw listingFailure;
+                if (originals == null) {
+                    try { originals = workingFiles.mediaFiles(project); }
+                    catch (IOException failure) { listingFailure = failure; throw failure; }
+                }
+                return WorkingProjectFiles.originalUri(originals, filename);
+            }
+        }
+    }
+
     public Uri mediaUri(Uri projectUri, String relativePath) throws IOException {
         synchronized (LOCK) {
             if (isWorkingProject(projectUri)) return workingFiles.mediaUri(projectUri, relativePath);
@@ -529,12 +709,15 @@ public final class ProjectStore {
                 boolean matches = cached.isFile() && expected.equals(digest(new FileInputStream(cached)));
                 if (!matches) {
                     File partial = new File(directory, cacheName + ".partial");
-                    try (InputStream input = zip.getInputStream(zip.getEntry(relativePath)); OutputStream output = new FileOutputStream(partial)) {
-                        transferBounded(input, output, MAX_ARCHIVE_BYTES);
+                    try {
+                        try (InputStream input = zip.getInputStream(zip.getEntry(relativePath)); OutputStream output = new FileOutputStream(partial)) {
+                            transferBounded(input, output, MAX_ARCHIVE_BYTES);
+                        }
+                        if (!expected.equals(digest(new FileInputStream(partial)))) throw new IOException("The extracted original failed its checksum.");
+                        if (!partial.renameTo(cached)) throw new IOException("Could not finalize the playback cache file.");
+                    } finally {
+                        deleteCacheFile(partial);
                     }
-                    if (!expected.equals(digest(new FileInputStream(partial)))) throw new IOException("The extracted original failed its checksum.");
-                    if (cached.exists() && !cached.delete()) throw new IOException("Could not replace an invalid playback cache file.");
-                    if (!partial.renameTo(cached)) throw new IOException("Could not finalize the playback cache file.");
                 }
                 return ArchiveMediaProvider.uriForFile(appContext, cached, filename);
             } catch (JSONException failure) { throw problem("The original's metadata is invalid", failure); }
@@ -565,28 +748,39 @@ public final class ProjectStore {
         }
     }
 
-    /** Adopts a verified original before its receipt becomes eligible for publication. */
-    void adoptWatchRecording(UUID clipId, File received) throws IOException {
+    enum WatchPending { NONE, ORIGINAL, JOURNAL_ONLY }
+
+    WatchPending watchPending(UUID clipId) {
         synchronized (CAPTURE_LOCK) {
-            ensurePendingDirectory();
             File pending = watchRecordingFile(clipId);
-            // An interrupted attempt may already have moved the same verified bytes.
-            // The importer checks the transfer against the durable receipt before retrying.
-            if (!pending.exists()) {
-                Files.move(received.toPath(), pending.toPath(), StandardCopyOption.ATOMIC_MOVE);
-            } else if (!pending.isFile() || pending.length() != received.length()) {
-                throw new IOException("The watch recording differs from the retained original.");
-            }
+            if (!Files.notExists(pending.toPath())) return WatchPending.ORIGINAL;
+            return hasCaptureJournal(pending) ? WatchPending.JOURNAL_ONLY : WatchPending.NONE;
+        }
+    }
+
+    /** Returns a previous original for verification outside the capture lock, or adopts the new one. */
+    FileInputStream prepareWatchRecording(UUID clipId, File received, boolean accepted) throws IOException {
+        synchronized (CAPTURE_LOCK) {
+            File pending = watchRecordingFile(clipId);
+            if (!Files.notExists(pending.toPath())) return new FileInputStream(pending);
+            // Publication can complete while a previously accepted clip is being retransmitted.
+            if (accepted && !hasCaptureJournal(pending)) return null;
+            if (received == null) throw new IOException("The pending watch original is missing. Send this recording again.");
+            ensurePendingDirectory();
+            Files.move(received.toPath(), pending.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            return null;
         }
     }
 
     /** A durable receipt owns this original until the project publisher clears it. */
-    void publishWatchRecording(Uri project, UUID clipId, long startedAt, long endedAt,
-                               JSONObject metadata) throws IOException {
+    void publishWatchRecording(Uri project, String projectId, UUID clipId, long startedAt, long endedAt,
+                               JSONObject metadata, Digest received) throws IOException {
         synchronized (CAPTURE_LOCK) {
             File pending = watchRecordingFile(clipId);
             if (pending.isFile()) {
-                stageCapture(project, "watch-" + clipId, "audio", pending, startedAt, endedAt, metadata, "complete");
+                stageCapture(project, "watch-" + clipId, "audio", pending, startedAt, endedAt, metadata, "complete", received, projectId);
+            } else if (hasCaptureJournal(pending)) {
+                throw new IOException("The watch recording is still waiting for its original.");
             }
         }
     }
@@ -595,8 +789,12 @@ public final class ProjectStore {
         return new File(pendingDirectory, "capture-watch-" + clipId + ".m4a");
     }
 
-    boolean hasPendingWatchRecording(UUID clipId) {
-        synchronized (CAPTURE_LOCK) { return watchRecordingFile(clipId).isFile(); }
+    private boolean hasCaptureJournal(File original) {
+        return hasJournal(journalFile(original));
+    }
+
+    private static boolean hasJournal(File journal) {
+        return !Files.notExists(journal.toPath()) || !Files.notExists(new File(journal.getPath() + ".bak").toPath());
     }
 
     Uri beginWatchTransfer(Uri project, boolean newReceipt) throws IOException {
@@ -641,7 +839,7 @@ public final class ProjectStore {
         JSONObject routes = null;
         for (File journal : journalFiles()) {
             JSONObject record;
-            try { record = readCaptureJournalFile(journal); }
+            try { record = readLocalJson(journal); }
             catch (JSONException failure) { throw problem("A pending recording could not be checked", failure); }
             if ((!includePending || !record.optBoolean("finalized"))
                     && !ACTIVE_CAPTURES.contains(record.optString("file"))) continue;
@@ -655,6 +853,12 @@ public final class ProjectStore {
                 matches = project.equals(routedCaptureProject(Uri.parse(source), routes));
             }
             if (matches) {
+                try {
+                    if (needsCaptureConfirmation(record))
+                        throw new IOException("Review unsaved captures in Project storage before finishing this project.");
+                } catch (JSONException invalid) {
+                    throw problem("Pending recording destinations could not be checked", invalid);
+                }
                 throw new IOException("Wait for this project's recordings and pending saves to finish first.");
             }
         }
@@ -662,12 +866,18 @@ public final class ProjectStore {
 
     public void beginCapture(Uri project, String entryId, String kind, File file,
                              long startedAt, JSONObject metadata) throws IOException {
+        beginCapture(project, entryId, kind, file, startedAt, metadata, knownProjectId(project));
+    }
+
+    void beginCapture(Uri project, String entryId, String kind, File file,
+                      long startedAt, JSONObject metadata, String projectId) throws IOException {
         synchronized (CAPTURE_LOCK) {
             requireOpenForCapture(project);
             validateCapture(project, entryId, kind, file, startedAt, startedAt);
             try {
                 JSONObject record = journal(project, entryId, kind, file, startedAt, startedAt, metadata, "recording", false);
-                writeJournal(file, mergeCaptureJournal(file, record, false));
+                if (projectId != null) record.put("projectId", projectId);
+                writeJournal(file, mergeCaptureJournal(file, record, null));
                 ACTIVE_CAPTURES.add(file.getName());
             } catch (JSONException failure) {
                 throw problem("Could not journal the recording before capture", failure);
@@ -734,6 +944,234 @@ public final class ProjectStore {
         }
     }
 
+    record OlderCapture(Uri project, String projectId, String fileName, String kind, long startedAtMs,
+                        String journalSha256, Digest original, boolean alreadySaved) {}
+
+    record CaptureReview(List<InterruptedAudio> clips, List<InterruptedCamera> cameras,
+                         List<OlderCapture> older, int unavailable) {}
+
+    CaptureReview reviewUnsavedCaptures(Uri project, String projectId) throws IOException {
+        JSONObject index = requireRecoveryProject(project, projectId);
+        File[] paths;
+        synchronized (CAPTURE_LOCK) { paths = journalFiles(); }
+        List<InterruptedAudio> clips = new ArrayList<>();
+        List<InterruptedCamera> cameras = new ArrayList<>();
+        List<OlderCapture> older = new ArrayList<>();
+        int unavailable = 0;
+        for (File path : paths) {
+            checkInterrupted();
+            try {
+                JSONObject journal;
+                synchronized (CAPTURE_LOCK) {
+                    journal = readCaptureJournalFile(path);
+                    if (ACTIVE_CAPTURES.contains(journal.getString("file"))) continue;
+                }
+                File file = new File(pendingDirectory, journal.getString("file"));
+                if (reviewableOlderCapture(journal, project, projectId)) {
+                    long start = journal.getLong("startedAtMs");
+                    String kind = journal.getString("kind");
+                    validateCapture(project, journal.getString("entryId"), kind, file, start, journal.getLong("endedAtMs"));
+                    if (journal.getInt("schemaVersion") != 1)
+                        throw new IOException("The older capture could not be verified.");
+                    JSONObject summary = pendingMediaSummary(journal, file);
+                    EntryAnnotations.validateMarkers(summary);
+                    boolean saved = Files.notExists(file.toPath());
+                    Digest original = saved ? verifiedPublishedOriginal(project, index, summary)
+                            : digest(new FileInputStream(file));
+                    if (!saved) verifyOlderDuplicate(index, summary, original);
+                    if (original.bytes == 0) throw new IOException("The original is empty.");
+                    verifyReceivedOriginal(journal, original);
+                    WatchRecordingImporter.verifyOlderReceipt(appContext, journal, projectId, original);
+                    older.add(new OlderCapture(project, projectId, file.getName(), kind, start, indexDigest(journal), original, saved));
+                } else if (isInterruptedAudio(journal, project, projectId)) {
+                    clips.add(InterruptedAudio.inspect(file, journal));
+                } else if (isInterruptedCamera(journal, project, projectId)
+                        && findMedia(index, journal.getString("captureId"), null) == null) {
+                    cameras.add(InterruptedCamera.inspect(file, journal));
+                }
+            } catch (InterruptedIOException stopped) {
+                throw stopped;
+            } catch (IOException | JSONException invalid) {
+                unavailable++;
+            }
+        }
+        clips.sort((a, b) -> Long.compare(b.startedAtMs(), a.startedAtMs()));
+        cameras.sort((a, b) -> Long.compare(b.startedAtMs(), a.startedAtMs()));
+        older.sort((a, b) -> Long.compare(b.startedAtMs(), a.startedAtMs()));
+        return new CaptureReview(clips, cameras, older, unavailable);
+    }
+
+    private boolean reviewableOlderCapture(JSONObject journal, Uri project, String projectId) throws JSONException {
+        if (!Boolean.TRUE.equals(journal.opt("finalized")) || journal.has("projectId")) return false;
+        Uri source = Uri.parse(journal.getString("projectUri"));
+        if (isWorkingProject(source)) return source.equals(project);
+        CaptureRoute route = captureRoute(source, legacyArchiveRoutes());
+        return project.equals(route.project()) && needsCaptureConfirmation(journal, route)
+                && (route.importedId() == null || projectId.equals(route.importedId()));
+    }
+
+    private static Digest checkedOlderMetadata(JSONObject media, JSONObject summary) throws IOException, JSONException {
+        for (String field : new String[]{"kind", "path", "startedAt", "endedAt", "status", "metadata", "markers"}) {
+            if (!summary.optString(field).equals(media.optString(field)))
+                throw new IOException("The saved capture no longer matches the older recording.");
+        }
+        return new Digest(media.getLong("bytes"), media.getString("sha256").toLowerCase(Locale.US));
+    }
+
+    private void verifyOlderDuplicate(JSONObject index, JSONObject summary, Digest original) throws IOException, JSONException {
+        JSONObject media = findMedia(index, summary.getString("id"), summary.getString("entryId"));
+        if (media != null && !original.equals(checkedOlderMetadata(media, summary)))
+            throw new IOException("The older capture differs from the indexed copy. Both originals were retained.");
+    }
+
+    private Digest verifiedPublishedOriginal(Uri project, JSONObject index, JSONObject summary)
+            throws IOException, JSONException {
+        JSONObject media = findMedia(index, summary.getString("id"), summary.getString("entryId"));
+        if (media == null) throw new IOException("The original is missing.");
+        Digest expected = checkedOlderMetadata(media, summary);
+        Uri source = workingFiles.mediaUri(project, media.getString("path"));
+        if (!expected.equals(digest(openInput(source), expected.bytes)))
+            throw new IOException("The saved original failed its checksum.");
+        return expected;
+    }
+
+    void confirmOlderCapture(OlderCapture reviewed) throws IOException {
+        File file = new File(pendingDirectory, reviewed.fileName());
+        validatePendingFile(file);
+        try {
+            JSONObject snapshot = readCaptureJournalFile(journalFile(file));
+            if (!reviewed.journalSha256().equals(indexDigest(snapshot)))
+                throw new IOException("This capture changed. Review it again before saving.");
+            String verifiedIndex = null;
+            Digest actual;
+            if (reviewed.alreadySaved()) {
+                JSONObject index = requireRecoveryProject(reviewed.project(), reviewed.projectId());
+                actual = verifiedPublishedOriginal(reviewed.project(), index, pendingMediaSummary(snapshot, file));
+                verifiedIndex = indexDigest(index);
+            } else actual = digest(new FileInputStream(file), reviewed.original().bytes);
+            if (!reviewed.original().equals(actual))
+                throw new IOException("The original changed. Review it again before saving.");
+            WatchRecordingImporter.verifyOlderReceipt(appContext, snapshot, reviewed.projectId(), actual);
+            synchronized (LOCK) {
+                JSONObject current = requireRecoveryProject(reviewed.project(), reviewed.projectId());
+                if (verifiedIndex != null && !verifiedIndex.equals(indexDigest(current)))
+                    throw new IOException("The project changed. Review this capture again.");
+                if (!reviewed.alreadySaved()) verifyOlderDuplicate(current, pendingMediaSummary(snapshot, file), actual);
+                synchronized (CAPTURE_LOCK) {
+                    JSONObject journal = readCaptureJournalFile(journalFile(file));
+                    if (ACTIVE_CAPTURES.contains(file.getName()) || !reviewableOlderCapture(journal, reviewed.project(), reviewed.projectId())
+                            || !indexDigest(journal).equals(reviewed.journalSha256()))
+                        throw new IOException("This capture changed. Review it again before saving.");
+                    if (reviewed.alreadySaved()) {
+                        if (!Files.notExists(file.toPath())) throw new IOException("The original reappeared. Review it again.");
+                        new AtomicFile(journalFile(file)).delete();
+                        if (hasCaptureJournal(file)) throw new IOException("The verified save is still marked as pending.");
+                    } else {
+                        journal.put("projectId", reviewed.projectId()).put("confirmedOlderCapture", true)
+                                .put("receivedBytes", actual.bytes).put("receivedSha256", actual.hex);
+                        writeJournal(file, journal);
+                    }
+                }
+            }
+        } catch (JSONException invalid) {
+            throw problem("The older capture could not be verified", invalid);
+        }
+        scheduleCapture(!reviewed.alreadySaved());
+    }
+
+    private JSONObject requireRecoveryProject(Uri project, String projectId) throws IOException {
+        synchronized (LOCK) {
+            try {
+                if (!isWorkingProject(project) || projectId == null || projectId.isEmpty() || !project.equals(currentProject()))
+                    throw new IOException("Reopen the original project to review unsaved captures.");
+                JSONObject index = workingFiles.read(project);
+                if (!projectId.equals(index.optString("id")))
+                    throw new IOException("This folder contains another project. Reopen the original project.");
+                synchronized (CAPTURE_LOCK) { requireOpenForCapture(project); }
+                return index;
+            } catch (JSONException invalid) {
+                throw problem("The project index could not be verified", invalid);
+            }
+        }
+    }
+
+    private boolean isInterruptedAudio(JSONObject journal, Uri project, String projectId) throws IOException, JSONException {
+        String name = journal.getString("file");
+        if (!"audio".equals(journal.getString("kind")) || name.startsWith("capture-watch-")
+                || !project.toString().equals(journal.optString("projectUri"))
+                || !projectId.equals(journal.optString("projectId"))
+                || !Boolean.FALSE.equals(journal.opt("finalized"))
+                || !"recording".equals(journal.optString("status"))) return false;
+        File file = new File(pendingDirectory, name);
+        long start = journal.getLong("startedAtMs");
+        validateCapture(project, journal.getString("entryId"), "audio", file, start, start);
+        validateAudioJournal(file, journal);
+        if (journal.getInt("schemaVersion") != 1 || journal.get("endedAtMs") != JSONObject.NULL
+                || !"recording".equals(journal.getJSONObject("metadata").optString("capturePhase")))
+            throw new IOException("The audio journal has no confirmed recording start.");
+        return true;
+    }
+
+    private boolean isInterruptedCamera(JSONObject journal, Uri project, String projectId) throws IOException, JSONException {
+        String kind = journal.getString("kind");
+        if (!("photo".equals(kind) || "video".equals(kind)) || !Boolean.FALSE.equals(journal.opt("finalized"))
+                || !"recording".equals(journal.optString("status"))
+                || !project.toString().equals(journal.optString("projectUri"))
+                || !projectId.equals(journal.optString("projectId"))) return false;
+        File file = new File(pendingDirectory, journal.getString("file"));
+        long start = journal.getLong("startedAtMs");
+        validateCapture(project, journal.getString("entryId"), kind, file, start, start);
+        return journal.getInt("schemaVersion") == 1 && journal.get("endedAtMs") == JSONObject.NULL
+                && "capture_request_wall_clock".equals(journal.getJSONObject("metadata").optString("timeSource"));
+    }
+
+    void recoverInterruptedCamera(InterruptedCamera reviewed) throws IOException {
+        File file = new File(pendingDirectory, reviewed.fileName());
+        validatePendingFile(file);
+        if (!reviewed.original().equals(digest(new FileInputStream(file), reviewed.original().bytes)))
+            throw new IOException("The camera original changed. Review it again before recovering.");
+        synchronized (LOCK) {
+            JSONObject index = requireRecoveryProject(reviewed.project(), reviewed.projectId());
+            synchronized (CAPTURE_LOCK) {
+                try {
+                    JSONObject journal = readCaptureJournalFile(journalFile(file));
+                    if (ACTIVE_CAPTURES.contains(file.getName()) || !isInterruptedCamera(journal, reviewed.project(), reviewed.projectId())
+                            || !indexDigest(journal).equals(reviewed.journalSha256())
+                            || findMedia(index, journal.getString("captureId"), null) != null)
+                        throw new IOException("This capture changed. Review it again before recovering.");
+                    stageCapture(reviewed.project(), journal.getString("entryId"), reviewed.kind(), file, reviewed.startedAtMs(),
+                            Math.addExact(reviewed.startedAtMs(), reviewed.durationMs()), reviewed.recoveredMetadata(journal),
+                            "interrupted", reviewed.original(), reviewed.projectId());
+                } catch (JSONException failure) {
+                    throw problem("The interrupted camera journal could not be verified", failure);
+                }
+            }
+        }
+    }
+
+    void recoverInterruptedAudio(InterruptedAudio reviewed) throws IOException {
+        File file = new File(pendingDirectory, reviewed.captureId() + ".m4a");
+        validatePendingFile(file);
+        if (!reviewed.original().equals(digest(new FileInputStream(file), reviewed.original().bytes)))
+            throw new IOException("The audio original changed. Review it again before recovering.");
+        synchronized (LOCK) {
+            requireRecoveryProject(reviewed.project(), reviewed.projectId());
+            synchronized (CAPTURE_LOCK) {
+                try {
+                    JSONObject journal = readCaptureJournalFile(journalFile(file));
+                    if (ACTIVE_CAPTURES.contains(file.getName()) || !isInterruptedAudio(journal, reviewed.project(), reviewed.projectId())
+                            || !indexDigest(journal).equals(reviewed.journalSha256()))
+                        throw new IOException("This recording changed. Review it again before recovering.");
+                    stageCapture(reviewed.project(), journal.getString("entryId"), "audio", file, reviewed.startedAtMs(),
+                            Math.addExact(reviewed.startedAtMs(), reviewed.durationMs()), reviewed.recoveredMetadata(journal),
+                            "interrupted", reviewed.original(), reviewed.projectId());
+                } catch (JSONException failure) {
+                    throw problem("The interrupted recording journal could not be verified", failure);
+                }
+            }
+        }
+    }
+
     /**
      * Durably finalizes a local original without touching the project provider or waiting
      * for ZIP publication. On success the publisher owns the retained original/journal.
@@ -742,6 +1180,12 @@ public final class ProjectStore {
     public JSONObject stageCapture(Uri project, String entryId, String kind, File file,
                                    long startedAt, long endedAt, JSONObject metadata,
                                    String status) throws IOException {
+        return stageCapture(project, entryId, kind, file, startedAt, endedAt, metadata, status, null, null);
+    }
+
+    private JSONObject stageCapture(Uri project, String entryId, String kind, File file,
+                                    long startedAt, long endedAt, JSONObject metadata,
+                                    String status, Digest received, String receivedProjectId) throws IOException {
         JSONObject summary;
         boolean newlyStaged;
         synchronized (CAPTURE_LOCK) {
@@ -749,8 +1193,18 @@ public final class ProjectStore {
             validateCapture(project, entryId, kind, file, startedAt, endedAt);
             if (!file.isFile() || file.length() == 0) throw new IOException("The finalized capture is empty or missing. It was not queued.");
             try {
-                JSONObject record = mergeCaptureJournal(file, journal(project, entryId, kind, file, startedAt, endedAt,
-                        metadata, status == null ? "complete" : status, true), true);
+                JSONObject next = journal(project, entryId, kind, file, startedAt, endedAt,
+                        metadata, status == null ? "complete" : status, true);
+                if (received != null) next.put("projectId", receivedProjectId);
+                JSONObject record = mergeCaptureJournal(file, next, received);
+                if (received != null) {
+                    if (receivedProjectId != null && !receivedProjectId.equals(record.getString("projectId"))) {
+                        throw new IOException("The pending recording belongs to a different project.");
+                    }
+                    verifyReceivedOriginal(record, received);
+                    if (file.length() != received.bytes) throw new IOException("The verified recording changed before staging.");
+                    record.put("receivedBytes", received.bytes).put("receivedSha256", received.hex);
+                }
                 summary = pendingMediaSummary(record, file);
                 EntryAnnotations.validateMarkers(summary);
                 newlyStaged = !record.has("stagedAt");
@@ -765,6 +1219,11 @@ public final class ProjectStore {
                 throw problem("The finalized capture could not be preserved in local pending storage", failure);
             }
         }
+        scheduleCapture(newlyStaged);
+        return summary;
+    }
+
+    private void scheduleCapture(boolean newlyStaged) {
         // Scheduling cannot undo local durability or turn a successful capture into a
         // recorder failure. Startup/manual retry also discovers these finalized journals.
         try {
@@ -772,24 +1231,43 @@ public final class ProjectStore {
             else ProjectPublisher.kick(appContext);
         }
         catch (RuntimeException failure) { lastError = "Capture saved locally; background saving could not start. Retry pending saves."; }
-        return summary;
     }
 
     /** Local pending notes for a UI overlay. No provider access, hashing, or archive LOCK. */
     public JSONArray pendingEntries(Uri project) throws IOException {
+        return pendingSnapshot(project).entries();
+    }
+
+    record PendingSnapshot(Uri project, String projectId, JSONArray entries, boolean needsConfirmation) {
+        boolean matches(Uri target, JSONObject index) {
+            return project != null && project.equals(target)
+                    && (index == null || index.optString("id").equals(projectId));
+        }
+    }
+
+    PendingSnapshot pendingSnapshot(Uri project) throws IOException {
         synchronized (CAPTURE_LOCK) {
             JSONArray result = new JSONArray();
-            if (project == null) return result;
+            if (project == null) return new PendingSnapshot(null, null, result, false);
+            boolean needsConfirmation = false;
+            String projectId = knownProjectId(project);
             Map<String, JSONObject> entries = new LinkedHashMap<>();
             try {
                 JSONObject routes = legacyArchiveRoutes();
                 for (File path : journalFiles()) {
                     try {
-                        JSONObject record = readLocalJson(path);
+                        JSONObject record = readCaptureJournalFile(path);
                         if (!record.optBoolean("finalized", false)) continue;
                         Uri source = Uri.parse(record.getString("projectUri"));
-                        Uri target = routedCaptureProject(source, routes);
+                        CaptureRoute route = captureRoute(source, routes);
+                        Uri target = route.project();
                         if (!project.equals(target) && !routes.optString(project.toString(), project.toString()).equals(target.toString())) continue;
+                        String owner = route.owner(record);
+                        if (projectId != null && owner != null && !projectId.equals(owner)) continue;
+                        if (needsCaptureConfirmation(record, route)) {
+                            needsConfirmation = true;
+                            continue;
+                        }
                         File original = new File(pendingDirectory, record.getString("file"));
                         validatePendingFile(original);
                         JSONObject media = pendingMediaSummary(record, original);
@@ -810,7 +1288,7 @@ public final class ProjectStore {
                     }
                 }
                 for (JSONObject entry : entries.values()) result.put(entry);
-                return result;
+                return new PendingSnapshot(project, projectId, result, needsConfirmation);
             } catch (JSONException failure) { throw problem("Pending project notes could not be read", failure); }
         }
     }
@@ -833,36 +1311,68 @@ public final class ProjectStore {
         return media;
     }
 
-    /** Optional derived view only. All mutations and fresh reads still verify the external ZIP. */
+    private static void verifyReceivedOriginal(JSONObject record, Digest actual) throws IOException, JSONException {
+        if ((record.has("receivedBytes") || record.has("receivedSha256"))
+                && (record.getLong("receivedBytes") != actual.bytes || !record.getString("receivedSha256").equals(actual.hex))) {
+            throw new IOException("The pending original differs from the verified recording.");
+        }
+    }
+
+    /** Optional derived view only. Mutations and fresh reads verify the external project. */
     public JSONObject readCachedProject(Uri project) {
+        return readCachedUpdate(project, null, 0);
+    }
+
+    private record CachedRevision(File slot, String projectId, long revision) {
+        boolean canUpdate(String displayedId, long displayedRevision) {
+            return displayedId == null || (projectId.equals(displayedId) && revision > displayedRevision);
+        }
+    }
+
+    boolean cacheNeedsRefresh(Uri project) {
+        return preferences.contains(STALE_CACHE + project);
+    }
+
+    JSONObject readCachedUpdate(Uri project, String displayedId, long displayedRevision) {
         if (project == null) return null;
         synchronized (CACHE_LOCK) {
             try {
-                JSONObject cached = readLocalJson(projectCacheFile(project));
+                if (cacheNeedsRefresh(project)) return null;
+                File slot = projectCacheFile(project);
+                if (lastCacheRead != null && slot.equals(lastCacheRead.slot())
+                        && !lastCacheRead.canUpdate(displayedId, displayedRevision)) return null;
+                byte[] bytes = ProjectIndexCache.read(slot);
+                JSONObject cached = ProjectJson.parseObject(bytes);
                 validateIndex(cached);
-                return cached;
+                String expectedId = knownProjectId(project);
+                if (expectedId != null && !expectedId.equals(cached.getString("id"))) return null;
+                if (isWorkingProject(project) && (expectedId == null || !preferences.contains(WORKING_NAME + project)))
+                    rememberWorkingIndex(project, cached);
+                lastCacheRead = new CachedRevision(slot, cached.getString("id"), cached.optLong("revision"));
+                return lastCacheRead.canUpdate(displayedId, displayedRevision) ? cached : null;
             } catch (IOException | JSONException | RuntimeException ignored) { return null; }
         }
     }
 
     private File projectCacheFile(Uri project) throws IOException {
-        Digest key = digest(new java.io.ByteArrayInputStream(project.toString().getBytes(StandardCharsets.UTF_8)));
-        return new File(projectCacheDirectory, key.hex + ".json");
+        return new File(projectCacheDirectory, digestText(project.toString()) + ".json");
     }
 
-    private void cacheVerifiedProject(Uri project, JSONObject index) {
+    private void cacheVerifiedProject(Uri project, JSONObject index) throws IOException {
+        cacheVerifiedProject(project, ProjectJson.encode(index.toString()));
+    }
+
+    private void cacheVerifiedProject(Uri project, byte[] bytes) {
         synchronized (CACHE_LOCK) {
-            AtomicFile atomic = null;
-            FileOutputStream output = null;
             try {
-                if (!projectCacheDirectory.isDirectory() && !projectCacheDirectory.mkdirs()) return;
-                atomic = new AtomicFile(projectCacheFile(project));
-                output = atomic.startWrite();
-                output.write(index.toString().getBytes(StandardCharsets.UTF_8));
-                atomic.finishWrite(output);
+                if (!projectCacheDirectory.isDirectory() && !projectCacheDirectory.mkdirs())
+                    throw new IOException("No directory available for the project cache.");
+                if (ProjectIndexCache.update(projectCacheFile(project), bytes)) lastCacheRead = null;
+                if (cacheNeedsRefresh(project)) preferences.edit().remove(STALE_CACHE + project).apply();
             } catch (IOException | RuntimeException ignored) {
-                if (atomic != null && output != null) atomic.failWrite(output);
-                // Cache failure never changes the validity of the selected project.
+                lastCacheRead = null;
+                // Restoring an older notebook can leave a stale cache with a higher revision.
+                if (!cacheNeedsRefresh(project)) preferences.edit().putBoolean(STALE_CACHE + project, true).apply();
             }
         }
     }
@@ -880,33 +1390,61 @@ public final class ProjectStore {
             File nextFile = null;
             try {
                 JSONObject record;
+                UUID stagingId;
                 synchronized (CAPTURE_LOCK) {
                     requireOpenForCapture(project);
                     record = mergeCaptureJournal(file, journal(project, entryId, kind, file, startedAt, endedAt, metadata,
-                            status == null ? "complete" : status, true), true);
+                            status == null ? "complete" : status, true), null);
+                    stagingId = record.has("stagingId") ? UUID.fromString(record.getString("stagingId")) : UUID.randomUUID();
+                    record.put("stagingId", stagingId.toString());
                     // Markers accepted before this boundary are retained in the finalized
                     // journal. Active marker writes never wait for archive/provider I/O.
                     writeJournal(file, record);
                 }
-                Uri target = captureDestination(project);
+                CaptureRoute route = captureDestination(project);
+                if (needsCaptureConfirmation(record, route))
+                    throw new IOException("Review unsaved captures in Project storage to confirm the destination.");
+                Uri target = route.project();
                 boolean working = isWorkingProject(target);
                 JSONObject index;
+                WorkingProjectFiles.IndexCopy workingBase = null;
                 if (working) {
                     completeWorkingEdit(target);
-                    index = readWorkingIndex(target);
+                    workingBase = workingFiles.readCopy(target);
+                    index = workingBase.index;
                 }
                 else {
                     completePublicationIfPresent(target);
                     previousArchive = readArchive(target, true);
                     index = previousArchive.index;
                 }
-                JSONObject existing = findMedia(index, captureId(file));
+                String owner = route.owner(record);
+                if (owner != null && !owner.equals(index.getString("id"))) {
+                    throw new IOException("This folder contains a different project. Restore the original project to save the pending capture.");
+                }
+                JSONObject existing = findMedia(index, captureId(file), entryId);
                 if (existing != null) {
+                    if (record.optBoolean("confirmedOlderCapture"))
+                        checkedOlderMetadata(existing, pendingMediaSummary(record, file));
+                    if (!kind.equals(existing.getString("kind"))
+                            || startedAt != parseInstant(existing.getString("startedAt"))
+                            || endedAt != parseInstant(existing.getString("endedAt"))) {
+                        throw new IOException("The indexed capture type or time changed. The pending original was retained.");
+                    }
                     Digest expected = new Digest(existing.getLong("bytes"), existing.getString("sha256").toLowerCase(Locale.US));
+                    verifyReceivedOriginal(record, expected);
                     if (file.isFile() && !expected.equals(digest(new FileInputStream(file)))) {
                         throw new IOException("This pending capture differs from the indexed original. Both copies were retained.");
                     }
-                    if (working) queueTranscript(target, index, existing);
+                    if (working) {
+                        workingFiles.addOriginal(target, existing, file, stagingId);
+                        WorkingProjectFiles.IndexCopy verified = workingFiles.recheckCopy(target, workingBase);
+                        if (verified != workingBase) {
+                            throw new IOException("The project changed during recording recovery. The pending copy was retained.");
+                        }
+                        queueTranscript(target, index, existing);
+                        recordWorkingPublication(target, verified);
+                    }
                     clearPending(file);
                     lastError = "";
                     return copy(existing);
@@ -915,6 +1453,7 @@ public final class ProjectStore {
                     throw new IOException("The finalized recording is empty or missing. It has not been added to the project.");
                 }
                 Digest source = digest(new FileInputStream(file));
+                verifyReceivedOriginal(record, source);
                 String filename = kind + "_" + FILE_STAMP.format(Instant.ofEpochMilli(startedAt))
                         + "_" + captureId(file) + extension(kind);
                 JSONObject media = new JSONObject();
@@ -935,7 +1474,7 @@ public final class ProjectStore {
                     media.put("markers", sortedMarkers(record.getJSONArray("markers")));
                     EntryAnnotations.validateMarkers(media);
                 }
-                JSONObject next = copy(index);
+                JSONObject next = ProjectJson.copyObject(index);
                 JSONArray entries = next.getJSONArray("entries");
                 JSONObject entry = null;
                 for (int i = 0; i < entries.length(); i++) {
@@ -951,13 +1490,13 @@ public final class ProjectStore {
                 entry.getJSONArray("media").put(media);
                 next.put("revision", index.optLong("revision", 0) + 1);
                 next.put("updatedAt", iso(System.currentTimeMillis()));
-                validateIndex(next);
                 if (working) {
-                    ProjectArchive.validatePortableIndex(next);
-                    try (InputStream original = new FileInputStream(file)) { workingFiles.addOriginal(target, media, original); }
-                    publishIndexEdit(target, null, next);
+                    WorkingProjectFiles.IndexCopy prepared = workingFiles.prepare(next);
+                    workingFiles.addOriginal(target, media, file, stagingId);
+                    publishWorkingIndex(target, workingBase, prepared);
                     queueTranscript(target, next, media);
                 } else {
+                    validateIndex(next);
                     nextFile = newWorkFile();
                     final String newPath = media.getString("path");
                     try (ZipFile oldZip = new ZipFile(previousArchive.file)) {
@@ -1006,32 +1545,31 @@ public final class ProjectStore {
         return pending;
     }
 
-    private JSONObject readWorkingIndex(Uri project) throws IOException, JSONException {
-        JSONObject index = workingFiles.read(project);
-        cacheVerifiedProject(project, index);
-        return index;
-    }
-
-    /** Copies one verified clip under the project lock. Recognition runs outside it. */
+    /** Bind the request under the project lock. A slow provider read must not block edits. */
     boolean copyTranscriptInput(AudioTranscriptionJob.Request request, File output) throws IOException {
+        Uri source;
+        long expectedBytes;
         synchronized (LOCK) {
             try {
                 if (!isWorkingProject(request.project)) return false;
-                JSONObject media = pendingTranscriptMedia(readWorkingIndex(request.project), request);
+                WorkingProjectFiles.IndexCopy verified = workingFiles.readCopy(request.project);
+                JSONObject media = pendingTranscriptMedia(request, verified.index, verified.bytes);
                 if (media == null) return false;
-                try (InputStream original = openInput(workingFiles.mediaUri(request.project, media.getString("path")));
-                     OutputStream target = new FileOutputStream(output)) {
-                    transferBounded(original, target, media.getLong("bytes"));
-                }
-                Digest actual = digest(new FileInputStream(output));
-                if (actual.bytes != media.getLong("bytes") || !request.sha256.equalsIgnoreCase(actual.hex)) {
-                    throw new IOException("The recording changed outside Fieldnote before it could be transcribed.");
-                }
-                return true;
+                source = workingFiles.mediaUri(request.project, media.getString("path"));
+                expectedBytes = media.getLong("bytes");
             } catch (JSONException failure) {
                 throw problem("The transcript's original could not be read", failure);
             }
         }
+        request.checkInputSpace(appContext, expectedBytes);
+        try (InputStream original = openInput(source); OutputStream target = new FileOutputStream(output)) {
+            transferBounded(original, target, expectedBytes);
+        }
+        Digest actual = digest(new FileInputStream(output));
+        if (actual.bytes != expectedBytes || !request.sha256.equalsIgnoreCase(actual.hex)) {
+            throw new IOException("The recording changed outside Fieldnote before it could be transcribed.");
+        }
+        return true;
     }
 
     /** Merge into the latest working index, keeping edits made during recognition. */
@@ -1040,30 +1578,39 @@ public final class ProjectStore {
             try {
                 if (!isWorkingProject(request.project)) return;
                 completeWorkingEdit(request.project);
-                JSONObject next = readWorkingIndex(request.project);
-                JSONObject media = pendingTranscriptMedia(next, request);
+                WorkingProjectFiles.IndexCopy verified = workingFiles.readCopy(request.project);
+                JSONObject next = ProjectJson.copyObject(verified.index);
+                JSONObject media = pendingTranscriptMedia(request, next, verified.bytes);
                 if (media == null) return;
                 media.put("transcript", result);
                 next.put("revision", next.getLong("revision") + 1);
                 next.put("updatedAt", iso(System.currentTimeMillis()));
-                try { publishIndexEdit(request.project, null, next); }
+                WorkingProjectFiles.IndexCopy prepared;
+                try { prepared = workingFiles.prepare(next); }
                 catch (ProjectJson.LimitExceededException full) {
                     media.put("transcript", new JSONObject().put("status", "failed"));
-                    publishIndexEdit(request.project, null, next);
+                    prepared = workingFiles.prepare(next);
                 }
+                publishWorkingIndex(request.project, verified, prepared);
             } catch (JSONException failure) {
                 throw problem("The transcript could not be saved to the project", failure);
             }
         }
     }
 
-    private JSONObject pendingTranscriptMedia(JSONObject index, AudioTranscriptionJob.Request request) throws JSONException {
-        if (!request.projectId.equals(index.getString("id"))) return null;
-        JSONObject media = findMedia(index, request.mediaId);
+    private JSONObject pendingTranscriptMedia(AudioTranscriptionJob.Request request, JSONObject index, byte[] verifiedBytes)
+            throws JSONException, IOException {
+        if (!request.projectId.equals(index.getString("id")))
+            throw new IOException("Restore the original project to resume its queued transcriptions.");
+        JSONObject media = findMedia(index, request.mediaId, null);
         if (media == null || !"audio".equals(media.optString("kind"))
                 || !request.sha256.equalsIgnoreCase(media.optString("sha256"))) return null;
         JSONObject transcript = media.optJSONObject("transcript");
-        return transcript != null && "pending".equals(transcript.optString("status")) ? media : null;
+        if (transcript == null) return null;
+        if ("pending".equals(transcript.optString("status"))) return media;
+        // The previous write can have committed before its verification read failed.
+        cacheVerifiedProject(request.project, verifiedBytes);
+        return null;
     }
 
     /**
@@ -1078,7 +1625,7 @@ public final class ProjectStore {
     /** Optional tags are committed with the text, in the same ZIP update. */
     public JSONObject saveText(Uri project, String entryId, String text, JSONObject metadata, JSONArray tags) throws IOException {
         if (text == null || text.trim().isEmpty()) throw new IOException("Enter some text before saving.");
-        return editEntry(project, entryId, null, text, metadata, tags, true);
+        return editEntry(project, entryId, null, text, metadata, tags, true, null);
     }
 
     /** Null fields are unchanged. Empty title clears it; text can be cleared if media remains. */
@@ -1093,19 +1640,61 @@ public final class ProjectStore {
 
     public JSONObject updateEntry(Uri project, String entryId, String title, String text,
                                   JSONObject metadata, JSONArray tags) throws IOException {
-        return editEntry(project, entryId, title, text, metadata, tags, false);
+        return editEntry(project, entryId, title, text, metadata, tags, false, null);
     }
 
     public JSONObject setEntryTags(Uri project, String entryId, JSONArray tags) throws IOException {
-        return editEntry(project, entryId, null, null, null, tags, false);
+        return editEntry(project, entryId, null, null, null, tags, false, null);
     }
 
     public static JSONArray normalizeTags(String commaSeparated) throws IOException {
         return EntryAnnotations.normalizeTags(commaSeparated);
     }
 
-    private JSONObject editEntry(Uri project, String entryId, String title, String text,
-                                 JSONObject metadata, JSONArray tags, boolean createIfMissing) throws IOException {
+    record NoteVersion(String title, String textDigest, String tags) {
+        static NoteVersion read(JSONObject entry) throws IOException {
+            JSONArray tags = entry.optJSONArray("tags");
+            return of(entry.optString("title", "").trim(), entry.optString("text", ""),
+                    tags == null ? null : EntryAnnotations.normalizeTags(tags));
+        }
+
+        static NoteVersion of(String title, String text, JSONArray tags) throws IOException {
+            return new NoteVersion(title == null ? "" : title, text == null || text.trim().isEmpty() ? null : digestText(text),
+                    tags == null ? "[]" : tags.toString());
+        }
+
+        static boolean changed(String field, String before, String current, String proposed) throws IOException {
+            if (java.util.Objects.equals(before, proposed) || java.util.Objects.equals(current, proposed)) return false;
+            if (!java.util.Objects.equals(before, current))
+                throw new IOException("The note's " + field + " changed while it was open. Copy your draft and reopen the note to review both versions.");
+            return true;
+        }
+    }
+
+    record EntryOrigin(long revision, String createdAt, NoteVersion original, NoteVersion submitted) {
+        EntryOrigin(long revision, String createdAt) { this(revision, createdAt, null, null); }
+
+        boolean matches(JSONObject project, JSONObject entry) {
+            return entry != null && project.optLong("revision") >= revision
+                    && createdAt.equals(entry.optString("createdAt"));
+        }
+
+        NoteVersion baselineFor(NoteVersion current) {
+            if (submitted == null) return original;
+            return new NoteVersion(
+                    current.title.equals(submitted.title) ? current.title : original.title,
+                    java.util.Objects.equals(current.textDigest, submitted.textDigest) ? current.textDigest : original.textDigest,
+                    current.tags.equals(submitted.tags) ? current.tags : original.tags);
+        }
+    }
+
+    JSONObject editEntry(Uri project, String entryId, String title, String text, JSONObject metadata,
+                         JSONArray tags, boolean createIfMissing, String expectedProjectId) throws IOException {
+        return editEntry(project, entryId, title, text, metadata, tags, createIfMissing, expectedProjectId, null);
+    }
+
+    JSONObject editEntry(Uri project, String entryId, String title, String text, JSONObject metadata,
+                         JSONArray tags, boolean createIfMissing, String expectedProjectId, EntryOrigin origin) throws IOException {
         synchronized (LOCK) {
             if (project == null) throw new IOException("Choose a project before saving a note.");
             if (entryId == null) {
@@ -1115,25 +1704,41 @@ public final class ProjectStore {
             if (entryId.trim().isEmpty()) throw new IOException("The entry ID is missing.");
             if (title != null) {
                 title = title.trim();
-                if (title.length() > 200) throw new IOException("Entry titles can contain at most 200 characters.");
+                if (title.length() > EntryAnnotations.TITLE_LENGTH) throw new IOException("Entry titles can contain at most 200 characters.");
             }
-            if (text != null && text.length() > 100_000) throw new IOException("A text note can contain at most 100,000 characters.");
+            if (text != null && text.length() > EntryAnnotations.TEXT_LENGTH) throw new IOException("A text note can contain at most 100,000 characters.");
             JSONArray normalizedTags = tags == null ? null : EntryAnnotations.normalizeTags(tags);
             ProjectArchive.Verified previous = null;
             try {
-                Uri target = captureDestination(project);
+                CaptureRoute route = captureDestination(project);
+                Uri target = route.project();
                 JSONObject next;
-                String workingBase = null;
+                WorkingProjectFiles.IndexCopy workingBase = null;
                 if (isWorkingProject(target)) {
                     completeWorkingEdit(target);
-                    next = readWorkingIndex(target);
-                    workingBase = indexDigest(next);
+                    workingBase = workingFiles.readCopy(target);
+                    next = ProjectJson.copyObject(workingBase.index);
                 } else {
                     completePublicationIfPresent(target);
                     previous = readArchive(target, true);
-                    next = copy(previous.index);
+                    next = ProjectJson.copyObject(previous.index);
+                }
+                verifyImportedProject(route.importedId(), next);
+                if (expectedProjectId != null && !expectedProjectId.equals(next.getString("id"))) {
+                    throw new IOException("This folder contains a different project. Restore the original project to save your note.");
                 }
                 JSONObject entry = findEntry(next, entryId);
+                if (origin != null && entry != null && !origin.matches(next, entry))
+                    throw new IOException("This note belongs to another version of the project. Copy your draft or restore the version you edited.");
+                if (origin != null && origin.original != null && entry != null) {
+                    NoteVersion current = NoteVersion.read(entry);
+                    NoteVersion before = origin.baselineFor(current);
+                    NoteVersion proposed = NoteVersion.of(title, text, normalizedTags);
+                    if (title != null && !NoteVersion.changed("title", before.title, current.title, proposed.title)) title = null;
+                    if (text != null && !NoteVersion.changed("text", before.textDigest, current.textDigest, proposed.textDigest)) text = null;
+                    if (normalizedTags != null && !NoteVersion.changed("tags", before.tags, current.tags, proposed.tags))
+                        normalizedTags = null;
+                }
                 boolean changed = false;
                 String now = iso(System.currentTimeMillis());
                 if (entry == null) {
@@ -1189,7 +1794,7 @@ public final class ProjectStore {
                 next.put("revision", next.optLong("revision", 0) + 1);
                 next.put("updatedAt", now);
                 if (workingBase != null) publishWorkingEdit(target, workingBase, next);
-                else publishIndexEdit(target, previous, next);
+                else publishArchiveEdit(target, previous, next);
                 lastError = "";
                 return copy(entry);
             } catch (JSONException | RuntimeException failure) {
@@ -1201,45 +1806,81 @@ public final class ProjectStore {
         }
     }
 
+    record MarkerTarget(Uri project, String projectId, String entryId, String mediaId, String sha256,
+                        long offsetMs, String createdAt, String originalLabel, String submittedLabel) {
+        MarkerTarget submitting(String label) {
+            return new MarkerTarget(project, projectId, entryId, mediaId, sha256, offsetMs, createdAt,
+                    originalLabel, EntryAnnotations.trimWhitespace(label));
+        }
+
+        boolean matchesOrigin(JSONObject marker) {
+            return createdAt == null || (offsetMs == marker.optLong("offsetMs")
+                    && mediaId.equals(marker.optString("mediaId")) && createdAt.equals(marker.optString("createdAt")));
+        }
+    }
+
     public JSONObject addAudioMarker(Uri project, String entryId, String mediaId, String markerId,
                                       long offsetMs, String label, long markedAt) throws IOException {
         JSONObject marker = EntryAnnotations.marker(mediaId, markerId, offsetMs, label, markedAt);
-        return editAudioMarker(project, entryId, mediaId, markerId, marker, null, MarkerEdit.ADD);
+        return editAudioMarker(markerTarget(project, entryId, mediaId), markerId, marker, null, MarkerEdit.ADD);
+    }
+
+    private MarkerTarget markerTarget(Uri project, String entryId, String mediaId) {
+        return new MarkerTarget(project, knownProjectId(project), entryId, mediaId, null, -1, null, null, null);
+    }
+
+    JSONObject saveNewMarkerDraft(MarkerTarget target, String markerId, String label) throws IOException {
+        JSONObject marker = EntryAnnotations.marker(target.mediaId, markerId, target.offsetMs, label, target.createdAt);
+        return editAudioMarker(target, markerId, marker, marker.optString("label"), MarkerEdit.SAVE_DRAFT);
     }
 
     public JSONObject updateAudioMarker(Uri project, String entryId, String mediaId,
                                          String markerId, String label) throws IOException {
-        String normalized = label == null ? "" : label.trim();
-        if (normalized.length() > 200) throw new IOException("Audio marker labels can contain at most 200 characters.");
-        return editAudioMarker(project, entryId, mediaId, markerId, null, normalized, MarkerEdit.RENAME);
+        return updateAudioMarker(markerTarget(project, entryId, mediaId), markerId, label);
+    }
+
+    JSONObject updateAudioMarker(MarkerTarget target, String markerId, String label) throws IOException {
+        String normalized = label == null ? "" : EntryAnnotations.trimWhitespace(label);
+        if (normalized.length() > EntryAnnotations.LABEL_LENGTH) throw new IOException("Audio marker labels can contain at most 200 characters.");
+        return editAudioMarker(target, markerId, null, normalized, MarkerEdit.RENAME);
     }
 
     /** Deleting an already-absent marker is a no-op, so a repeated request is safe. */
     public boolean deleteAudioMarker(Uri project, String entryId, String mediaId, String markerId) throws IOException {
-        return editAudioMarker(project, entryId, mediaId, markerId, null, null, MarkerEdit.DELETE) != null;
+        return deleteAudioMarker(markerTarget(project, entryId, mediaId), markerId);
     }
 
-    private enum MarkerEdit { ADD, RENAME, DELETE }
+    boolean deleteAudioMarker(MarkerTarget target, String markerId) throws IOException {
+        return editAudioMarker(target, markerId, null, null, MarkerEdit.DELETE) != null;
+    }
 
-    private JSONObject editAudioMarker(Uri project, String entryId, String mediaId, String markerId,
+    private enum MarkerEdit { ADD, SAVE_DRAFT, RENAME, DELETE }
+
+    private JSONObject editAudioMarker(MarkerTarget clip, String markerId,
                                         JSONObject added, String label, MarkerEdit edit) throws IOException {
         synchronized (LOCK) {
+            Uri project = clip.project;
+            String entryId = clip.entryId, mediaId = clip.mediaId;
             if (project == null || entryId == null || entryId.trim().isEmpty() || mediaId == null || mediaId.trim().isEmpty()
                     || markerId == null || markerId.trim().isEmpty()) throw new IOException("Choose the audio recording and marker to edit.");
             ProjectArchive.Verified previous = null;
             try {
-                Uri target = captureDestination(project);
+                CaptureRoute route = captureDestination(project);
+                Uri target = route.project();
                 JSONObject next;
-                String workingBase = null;
+                WorkingProjectFiles.IndexCopy workingBase = null;
                 if (isWorkingProject(target)) {
                     completeWorkingEdit(target);
-                    next = readWorkingIndex(target);
-                    workingBase = indexDigest(next);
+                    workingBase = workingFiles.readCopy(target);
+                    next = ProjectJson.copyObject(workingBase.index);
                 } else {
                     completePublicationIfPresent(target);
                     previous = readArchive(target, true);
-                    next = copy(previous.index);
+                    next = ProjectJson.copyObject(previous.index);
                 }
+                verifyImportedProject(route.importedId(), next);
+                if (clip.projectId != null && !clip.projectId.equals(next.getString("id")))
+                    throw new IOException("The project in this folder has changed. Restore the original project to retry.");
                 JSONObject entry = findEntry(next, entryId);
                 if (entry == null) throw new IOException("This entry no longer exists in the project.");
                 JSONObject audio = null;
@@ -1249,11 +1890,20 @@ public final class ProjectStore {
                     if (mediaId.equals(candidate.getString("id"))) { audio = candidate; break; }
                 }
                 if (audio == null || !"audio".equals(audio.getString("kind"))) throw new IOException("The marker's audio recording is not in this entry.");
+                if (clip.sha256 != null && !clip.sha256.equalsIgnoreCase(audio.optString("sha256")))
+                    throw new IOException("The recording in this entry has changed. Restore the original recording to retry.");
                 JSONArray markers = audio.has("markers") ? audio.getJSONArray("markers") : new JSONArray();
                 JSONObject existing = findMarker(markers, markerId);
+                if (existing != null && !clip.matchesOrigin(existing))
+                    throw new IOException("This marker was replaced. The replacement was not changed.");
+                if (existing != null && (clip.originalLabel != null || clip.submittedLabel != null)) {
+                    String current = existing.getString("label");
+                    if (!current.equals(clip.originalLabel) && !current.equals(clip.submittedLabel) && !current.equals(label))
+                        throw new IOException("This marker was renamed while it was open. Copy your label and reopen the recording.");
+                }
                 JSONObject result;
                 String now = iso(System.currentTimeMillis());
-                if (edit == MarkerEdit.ADD) {
+                if (edit == MarkerEdit.ADD || (edit == MarkerEdit.SAVE_DRAFT && existing == null)) {
                     if (existing != null) {
                         requireSameMarkerIntent(existing, added);
                         lastError = "";
@@ -1261,7 +1911,7 @@ public final class ProjectStore {
                     }
                     markers.put(added);
                     result = added;
-                } else if (edit == MarkerEdit.RENAME) {
+                } else if (edit == MarkerEdit.RENAME || edit == MarkerEdit.SAVE_DRAFT) {
                     if (existing == null) throw new IOException("This audio marker no longer exists.");
                     if (label.equals(existing.getString("label"))) {
                         lastError = "";
@@ -1284,7 +1934,7 @@ public final class ProjectStore {
                 next.put("revision", next.optLong("revision", 0) + 1);
                 next.put("updatedAt", now);
                 if (workingBase != null) publishWorkingEdit(target, workingBase, next);
-                else publishIndexEdit(target, previous, next);
+                else publishArchiveEdit(target, previous, next);
                 lastError = "";
                 return copy(result);
             } catch (JSONException | RuntimeException failure) {
@@ -1327,15 +1977,21 @@ public final class ProjectStore {
         return result;
     }
 
+    private void publishWorkingIndex(Uri target, WorkingProjectFiles.IndexCopy previous, WorkingProjectFiles.IndexCopy next)
+            throws IOException, JSONException {
+        workingFiles.writeIndex(target, previous, next);
+        recordWorkingPublication(target, next);
+    }
+
+    private void recordWorkingPublication(Uri target, WorkingProjectFiles.IndexCopy verified) {
+        if (verified.index.optString("id").equals(knownProjectId(target))) rememberWorkingIndex(target, verified.index);
+        cacheVerifiedProject(target, verified.bytes);
+        publishedGeneration++;
+    }
+
     /** Rebuilds only the index; every existing original is streamed without modification. */
-    private void publishIndexEdit(Uri target, ProjectArchive.Verified previous, JSONObject next) throws IOException, JSONException {
+    private void publishArchiveEdit(Uri target, ProjectArchive.Verified previous, JSONObject next) throws IOException, JSONException {
         validateIndex(next);
-        if (previous == null) {
-            workingFiles.writeIndex(target, next);
-            cacheVerifiedProject(target, next);
-            publishedGeneration++;
-            return;
-        }
         File work = newWorkFile();
         try (ZipFile originals = new ZipFile(previous.file)) {
             ProjectArchive.Verified built = ProjectArchive.build(work, next, path -> {
@@ -1356,58 +2012,103 @@ public final class ProjectStore {
     }
 
     private File workingEditDirectory(Uri project) throws IOException {
-        return new File(workingEditsDirectory, digest(new java.io.ByteArrayInputStream(
-                project.toString().getBytes(StandardCharsets.UTF_8))).hex);
+        return new File(workingEditsDirectory, digestText(project.toString()));
     }
 
     private static boolean hasWorkingEdit(File directory) {
-        return new File(directory, "edit.json").isFile() || new File(directory, "edit.json.bak").isFile();
+        return hasJournal(new File(directory, "edit.json"));
     }
 
-    private File[] workingEditDirectories() {
-        File[] directories = workingEditsDirectory.listFiles(file -> file.isDirectory() && hasWorkingEdit(file));
-        return directories == null ? new File[0] : directories;
+    private File[] workingEditDirectories() throws IOException {
+        return listRecoveryFiles(workingEditsDirectory, file -> file.isDirectory() && hasWorkingEdit(file));
     }
 
-    private static String indexDigest(JSONObject index) throws IOException {
-        return digest(new java.io.ByteArrayInputStream(index.toString().getBytes(StandardCharsets.UTF_8))).hex;
+    static String indexDigest(JSONObject index) throws IOException {
+        return digestText(index.toString());
     }
+
+    record EditBase(String sha256, boolean exactBytes) {
+        boolean matches(WorkingProjectFiles.IndexCopy copy) throws IOException {
+            // Older journals hashed the parsed index, which can normalize numbers and whitespace.
+            return sha256.equals(exactBytes ? digestBytes(copy.bytes) : indexDigest(copy.index));
+        }
+    }
+
+    private record PreparedEdit(WorkingProjectFiles.IndexCopy previous, EditBase base,
+                                WorkingProjectFiles.IndexCopy next, String nextSha256) {}
 
     /** Note and marker edits have no capture journal of their own. */
-    private void publishWorkingEdit(Uri target, String previousSha256, JSONObject next) throws IOException, JSONException {
-        byte[] encoded = workingFiles.encode(next);
+    private void publishWorkingEdit(Uri target, WorkingProjectFiles.IndexCopy previous, JSONObject next)
+            throws IOException, JSONException {
+        EditBase base = new EditBase(digestBytes(previous.bytes), true);
+        WorkingProjectFiles.IndexCopy prepared = workingFiles.prepare(next);
+        byte[] encoded = prepared.bytes;
+        String nextSha256 = digestBytes(encoded);
         File directory = workingEditDirectory(target);
         if (hasWorkingEdit(directory)) throw new IOException("An earlier edit needs to be retried first.");
         if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("There is no space to preserve the project edit.");
         writeDurableBytes(new File(directory, "next.json"), encoded, "Could not preserve the edited project index");
         writeAtomicJson(new File(directory, "edit.json"), new JSONObject().put("projectUri", target.toString())
-                .put("previousSha256", previousSha256).put("nextSha256", indexDigest(next)));
-        completeWorkingEdit(target);
+                .put("previousSha256", base.sha256).put("exactBase", base.exactBytes).put("nextSha256", nextSha256));
+        try {
+            completeWorkingEdit(target, null, new PreparedEdit(previous, base, prepared, nextSha256));
+        } catch (IOException | JSONException | RuntimeException failure) {
+            String reason = failure.getMessage();
+            throw new IOException("This edit was kept for retry and may still save automatically."
+                    + (reason == null ? "" : " " + reason), failure);
+        }
     }
 
     private void completeWorkingEdit(Uri project) throws IOException, JSONException {
+        completeWorkingEdit(project, null);
+    }
+
+    private void completeWorkingEdit(Uri project, String finishingId) throws IOException, JSONException {
+        completeWorkingEdit(project, finishingId, null);
+    }
+
+    private void completeWorkingEdit(Uri project, String finishingId, PreparedEdit prepared)
+            throws IOException, JSONException {
         File directory = workingEditDirectory(project);
-        if (!hasWorkingEdit(directory)) return;
+        if (!hasWorkingEdit(directory)) {
+            if (prepared != null) throw new IOException("The saved edit journal could not be found.");
+            return;
+        }
         File marker = new File(directory, "edit.json");
         JSONObject record = readLocalJson(marker);
         if (!isWorkingProject(project) || !project.toString().equals(record.getString("projectUri"))) {
             throw new IOException("The retained edit does not belong to this working project.");
         }
-        File pending = new File(directory, "next.json");
-        JSONObject next = readLocalJson(pending);
+        AtomicFile pending = new AtomicFile(new File(directory, "next.json"));
         String nextSha256 = record.getString("nextSha256");
-        if (!nextSha256.equals(indexDigest(next))) throw new IOException("The retained project edit failed verification.");
-        String currentSha256 = indexDigest(readWorkingIndex(project));
-        if (!nextSha256.equals(currentSha256)) {
-            if (!currentSha256.equals(record.getString("previousSha256"))) {
+        EditBase base = new EditBase(record.getString("previousSha256"), record.optBoolean("exactBase"));
+        WorkingProjectFiles.IndexCopy edit;
+        if (prepared == null) {
+            // JSON number spellings can change on parsing. Verify and publish the actual staged bytes.
+            byte[] encoded = readBytes(pending.openRead());
+            if (!nextSha256.equals(digestBytes(encoded))) throw new IOException("The retained project edit failed verification.");
+            edit = workingFiles.recoverEdit(encoded);
+        } else {
+            if (!nextSha256.equals(prepared.nextSha256) || !base.equals(prepared.base)
+                    || !matchesBytes(pending.openRead(), prepared.next.bytes))
+                throw new IOException("The retained project edit failed verification.");
+            edit = prepared.next;
+        }
+        requireFinishIdentity(edit.index, finishingId);
+        WorkingProjectFiles.IndexCopy current = prepared == null ? workingFiles.readForRetry(project, base, edit)
+                : workingFiles.recheckCopy(project, prepared.previous);
+        if (Arrays.equals(current.bytes, edit.bytes)) {
+            recordWorkingPublication(project, current);
+        } else {
+            if (prepared == null ? !base.matches(current) : current != prepared.previous) {
                 throw new IOException("The working project changed outside Fieldnote during a pending edit. Both copies were preserved.");
             }
-            publishIndexEdit(project, null, next);
+            publishWorkingIndex(project, current, edit);
         }
         synchronized (CAPTURE_LOCK) {
             new AtomicFile(marker).delete();
             if (!hasWorkingEdit(directory)) {
-                new AtomicFile(pending).delete();
+                pending.delete();
                 directory.delete();
             }
         }
@@ -1418,7 +2119,10 @@ public final class ProjectStore {
         synchronized (LOCK) {
             int saved = 0;
             IOException lastFailure = null;
-            for (File directory : workingEditDirectories()) {
+            File[] edits;
+            try { edits = workingEditDirectories(); }
+            catch (IOException failure) { lastFailure = failure; edits = new File[0]; }
+            for (File directory : edits) {
                 checkInterrupted();
                 try {
                     JSONObject edit = readLocalJson(new File(directory, "edit.json"));
@@ -1431,13 +2135,20 @@ public final class ProjectStore {
                     lastFailure = problem("A working project edit is unreadable; recovery data was retained", failure);
                 }
             }
-            for (File directory : publicationDirectories()) {
+            File[] publications;
+            try { publications = publicationDirectories(); }
+            catch (IOException failure) { lastFailure = failure; publications = new File[0]; }
+            File[] journals;
+            try { journals = journalFiles(); }
+            catch (IOException failure) { lastFailure = failure; journals = new File[0]; }
+            Set<String> captureIds = publications.length == 0 ? java.util.Collections.emptySet() : journalCaptureIds(journals);
+            for (File directory : publications) {
                 checkInterrupted();
                 try {
                     JSONObject publication = readLocalJson(new File(directory, "publication.json"));
                     Uri target = Uri.parse(publication.getString("projectUri"));
                     if (!directory.equals(publicationDirectory(target))) throw new IOException("A ZIP recovery journal is stored under an unexpected location.");
-                    boolean hasCaptureJournal = publicationHasCaptureJournal(publication);
+                    boolean hasCaptureJournal = captureIds.contains(publication.optString("captureId"));
                     completePublicationIfPresent(target);
                     if (!isLegacyFinish(publication)) {
                         rememberProject(target);
@@ -1449,11 +2160,11 @@ public final class ProjectStore {
                     lastFailure = problem("A ZIP recovery journal is unreadable; recovery copies were retained", failure);
                 }
             }
-            for (File path : journalFiles()) {
+            for (File path : journals) {
                 checkInterrupted();
                 try {
                     JSONObject record = readCaptureJournalFile(path);
-                    if (!record.optBoolean("finalized", false)) continue;
+                    if (!record.optBoolean("finalized", false) || needsCaptureConfirmation(record)) continue;
                     File file = new File(pendingDirectory, record.getString("file"));
                     validatePendingFile(file);
                     saveCapture(Uri.parse(record.getString("projectUri")), record.getString("entryId"),
@@ -1479,51 +2190,75 @@ public final class ProjectStore {
     static final class PendingCounts {
         final int pendingCount;
         final int finalizedCount;
+        final boolean needsPublication;
 
-        private PendingCounts(int pendingCount, int finalizedCount) {
+        private PendingCounts(int pendingCount, int finalizedCount, boolean needsPublication) {
             this.pendingCount = pendingCount;
             this.finalizedCount = finalizedCount;
+            this.needsPublication = needsPublication;
         }
     }
 
     /** Capture both counts under one lock; journal reads must stay off the main thread. */
-    PendingCounts pendingCounts() {
-        synchronized (CAPTURE_LOCK) {
-            int pending = Math.max(0, pendingCount());
-            int finalized = Math.max(0, Math.min(pending, retryablePendingCount()));
-            return new PendingCounts(pending, finalized);
-        }
-    }
+    PendingCounts pendingCounts() { return countPending(true); }
 
     /** Journals plus orphan staging files, including output that cannot be safely auto-retried. */
-    public int pendingCount() {
+    public int pendingCount() { return countPending(false).pendingCount; }
+
+    public int retryablePendingCount() { return pendingCounts().finalizedCount; }
+
+    public int unfinishedPendingCount() {
+        PendingCounts counts = pendingCounts();
+        return counts.pendingCount - counts.finalizedCount;
+    }
+
+    private PendingCounts countPending(boolean includeFinalized) {
+        try { return readPendingCounts(includeFinalized); }
+        catch (IOException failure) { throw new UncheckedIOException(failure); }
+    }
+
+    private PendingCounts readPendingCounts(boolean includeFinalized) throws IOException {
         synchronized (CAPTURE_LOCK) {
-            File[] journals = journalFiles();
+            File[] captures = pendingFiles();
+            File[] journals = journalFiles(captures);
             Set<String> journaled = new HashSet<>();
+            int edits = workingEditDirectories().length;
+            int pending = journals.length + edits;
+            int finalized = edits;
+            boolean unreadable = false;
             for (File journal : journals) {
                 String name = journal.getName();
                 journaled.add(name.substring(0, name.length() - ".json".length()));
+                if (!includeFinalized) continue;
+                try {
+                    JSONObject record = readCaptureJournalFile(journal);
+                    if (record.optBoolean("finalized") && !needsCaptureConfirmation(record)) finalized++;
+                }
+                catch (IOException | JSONException failure) { unreadable = true; }
             }
-            int count = journals.length + extraPublicationCount(false);
-            File[] originals = pendingDirectory.listFiles((directory, name) -> name.startsWith("capture-")
-                    && (name.endsWith(".m4a") || name.endsWith(".jpg") || name.endsWith(".mp4")));
-            if (originals != null) for (File original : originals) if (!journaled.contains(original.getName())) count++;
-            return count;
+            for (File original : captures) {
+                String name = original.getName();
+                if ((name.endsWith(".m4a") || name.endsWith(".jpg") || name.endsWith(".mp4"))
+                        && !journaled.contains(name)) pending++;
+            }
+            File[] publications = publicationDirectories();
+            Set<String> captureIds = publications.length == 0 ? java.util.Collections.emptySet() : journalCaptureIds(journals);
+            for (File directory : publications) {
+                try {
+                    JSONObject record = readLocalJson(new File(directory, "publication.json"));
+                    if (captureIds.contains(record.optString("captureId"))) continue;
+                    finalized++;
+                } catch (IOException | JSONException failure) { unreadable = true; }
+                pending++;
+            }
+            return new PendingCounts(pending, finalized, finalized > 0 || unreadable || publications.length > 0);
         }
     }
 
-    public int retryablePendingCount() {
-        synchronized (CAPTURE_LOCK) {
-            int count = extraPublicationCount(true);
-            for (File file : journalFiles()) {
-                try { if (readCaptureJournalFile(file).optBoolean("finalized", false)) count++; }
-                catch (IOException | JSONException ignored) { /* Corrupt journals remain unfinished. */ }
-            }
-            return count;
-        }
+    void releaseStoppedCapture(File file) {
+        if (file == null || !pendingDirectory.equals(file.getParentFile())) return;
+        synchronized (CAPTURE_LOCK) { ACTIVE_CAPTURES.remove(file.getName()); }
     }
-
-    public int unfinishedPendingCount() { synchronized (CAPTURE_LOCK) { return pendingCount() - retryablePendingCount(); } }
 
     /** Removes only empty captures. Nonempty failed output is retained with an honest status. */
     public void abandonCapture(File file, String reason) throws IOException {
@@ -1570,17 +2305,27 @@ public final class ProjectStore {
         } finally { deleteWorkFile(work); }
     }
 
-    private Uri captureDestination(Uri original) throws IOException, JSONException {
+    private static void verifyImportedProject(String importedId, JSONObject index) throws IOException {
+        if (importedId != null && !importedId.equals(index.optString("id")))
+            throw new IOException("This folder contains a different project. Restore the original imported project.");
+    }
+
+    private record CaptureRoute(Uri project, String importedId) {
+        String owner(JSONObject journal) { return journal.optString("projectId", importedId); }
+    }
+
+    private CaptureRoute captureDestination(Uri original) throws IOException, JSONException {
         requireOpenForCapture(original);
-        if (isWorkingProject(original)) return original;
-        Uri destination = routedCaptureProject(original, legacyArchiveRoutes());
+        if (isWorkingProject(original)) return new CaptureRoute(original, null);
+        CaptureRoute route = captureRoute(original, legacyArchiveRoutes());
+        Uri destination = route.project();
         if (isWorkingProject(destination)) {
             requireOpenForCapture(destination);
-            return destination;
+            return route;
         }
         if (!isArchiveFixture(destination)) throw new IOException("Import the earlier project into an editable folder to recover its pending recordings.");
         if (!isArchive(destination)) throw new IOException("Convert this older project folder to a ZIP before saving changes.");
-        return destination;
+        return route;
     }
 
     private JSONObject legacyArchiveRoutes() throws JSONException {
@@ -1588,19 +2333,24 @@ public final class ProjectStore {
     }
 
     private Uri routedCaptureProject(Uri original, JSONObject routes) {
-        if (isWorkingProject(original)) return original;
+        return captureRoute(original, routes).project();
+    }
+
+    private CaptureRoute captureRoute(Uri original, JSONObject routes) {
+        if (isWorkingProject(original)) return new CaptureRoute(original, null);
         // Consult a completed migration route first: the preserved source folder can move
         // after conversion without stranding a beta.1 pending recording.
         String routed = routes.optString(original.toString(), "");
         Uri destination = routed.isEmpty() ? original : Uri.parse(routed);
-        Uri editable = editableCopy(original, destination);
-        return editable == null ? destination : editable;
-    }
-
-    private Uri editableCopy(Uri original, Uri destination) {
+        Uri source = original;
         Uri editable = preferenceUri(EDITABLE_COPY + original);
-        if (!isWorkingProject(editable)) editable = preferenceUri(EDITABLE_COPY + destination);
-        return isWorkingProject(editable) ? editable : null;
+        if (!isWorkingProject(editable)) {
+            source = destination;
+            editable = preferenceUri(EDITABLE_COPY + destination);
+        }
+        return isWorkingProject(editable)
+                ? new CaptureRoute(editable, preferences.getString(IMPORTED_ID + source, null))
+                : new CaptureRoute(destination, null);
     }
 
     private boolean isArchiveFixture(Uri location) {
@@ -1689,13 +2439,38 @@ public final class ProjectStore {
         } catch (RuntimeException failure) { throw problem("The project location is invalid", failure); }
     }
 
+    void clearInterruptedArchiveWork() {
+        synchronized (LOCK) {
+            if (archiveWorkDirectory.equals(checkedArchiveWorkDirectory)) return;
+            clearCacheFiles(archiveWorkDirectory, Pattern.compile("project-[0-9]+\\.zip"));
+            clearCacheFiles(ArchiveMediaProvider.cacheDirectory(appContext),
+                    Pattern.compile("[a-f0-9]{64}\\.(m4a|jpg|mp4)\\.partial"));
+            checkedArchiveWorkDirectory = archiveWorkDirectory;
+        }
+    }
+
+    private static void clearCacheFiles(File directory, Pattern names) {
+        if (!Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS)) return;
+        File[] files = directory.listFiles((parent, name) -> names.matcher(name).matches());
+        if (files == null) {
+            Log.w("Fieldnote", "Could not list temporary archive files.");
+            return;
+        }
+        for (File file : files) deleteCacheFile(file);
+    }
+
+    private static void deleteCacheFile(File file) {
+        if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) && !file.delete() && file.exists())
+            Log.w("Fieldnote", "A temporary archive file could not be removed.");
+    }
+
     private File newWorkFile() throws IOException {
         if (!archiveWorkDirectory.isDirectory() && !archiveWorkDirectory.mkdirs()) throw new IOException("There is no space to stage the project ZIP on this phone.");
         return File.createTempFile("project-", ".zip", archiveWorkDirectory);
     }
 
     private void deleteWorkFile(File file) {
-        if (file != null && archiveWorkDirectory.equals(file.getParentFile())) file.delete();
+        if (file != null && archiveWorkDirectory.equals(file.getParentFile())) deleteCacheFile(file);
     }
 
     private ProjectArchive.Verified readExternalArchive(Uri uri) throws IOException {
@@ -1718,7 +2493,7 @@ public final class ProjectStore {
         } catch (IOException failure) {
             deleteWorkFile(work);
             if (readCompleted && !(failure instanceof InterruptedIOException)
-                    && !(failure instanceof ProjectJson.LimitExceededException) && !Thread.currentThread().isInterrupted())
+                    && !(failure instanceof ProjectJson.UnsupportedDocumentException) && !Thread.currentThread().isInterrupted())
                 throw new InvalidProjectArchiveException(failure);
             throw failure;
         }
@@ -1756,13 +2531,11 @@ public final class ProjectStore {
     }
 
     private File publicationDirectory(Uri uri) throws IOException {
-        Digest key = digest(new java.io.ByteArrayInputStream(uri.toString().getBytes(StandardCharsets.UTF_8)));
-        return new File(publicationsDirectory, key.hex);
+        return new File(publicationsDirectory, digestText(uri.toString()));
     }
 
     private boolean hasPublication(File directory) {
-        File record = new File(directory, "publication.json");
-        return record.isFile() || new File(record.getPath() + ".bak").isFile();
+        return hasJournal(new File(directory, "publication.json"));
     }
 
     private JSONObject publicationRecord(File directory, Uri uri) throws IOException, JSONException {
@@ -1935,31 +2708,17 @@ public final class ProjectStore {
         directory.delete();
     }
 
-    private boolean publicationHasCaptureJournal(JSONObject record) {
-        String id = record.optString("captureId", "");
-        if (id.isEmpty()) return false;
-        for (File journal : journalFiles()) {
-            String mediaName = journal.getName().substring(0, journal.getName().length() - 5);
-            if (id.equals(captureId(new File(pendingDirectory, mediaName)))) return true;
+    private static Set<String> journalCaptureIds(File[] journals) {
+        Set<String> ids = new HashSet<>();
+        for (File journal : journals) {
+            String name = journal.getName();
+            ids.add(captureId(new File(name.substring(0, name.length() - ".json".length()))));
         }
-        return false;
+        return ids;
     }
 
-    private int extraPublicationCount(boolean onlyRetryable) {
-        int count = workingEditDirectories().length;
-        for (File directory : publicationDirectories()) {
-            try {
-                if (!publicationHasCaptureJournal(readLocalJson(new File(directory, "publication.json")))) count++;
-            } catch (IOException | JSONException failure) {
-                if (!onlyRetryable) count++;
-            }
-        }
-        return count;
-    }
-
-    private File[] publicationDirectories() {
-        File[] directories = publicationsDirectory.listFiles(file -> file.isDirectory() && hasPublication(file));
-        return directories == null ? new File[0] : directories;
+    private File[] publicationDirectories() throws IOException {
+        return listRecoveryFiles(publicationsDirectory, file -> file.isDirectory() && hasPublication(file));
     }
 
     private void writeAtomicJson(File file, JSONObject value) throws IOException, JSONException {
@@ -1970,7 +2729,7 @@ public final class ProjectStore {
 
     /** The caller owns journal synchronization and validates the destination. */
     private void writeDurableJournal(File file, JSONObject value, String failureMessage) throws IOException, JSONException {
-        writeDurableBytes(file, value.toString(2).getBytes(StandardCharsets.UTF_8), failureMessage);
+        writeDurableBytes(file, ProjectJson.encode(value.toString(2)), failureMessage);
     }
 
     private void writeDurableBytes(File file, byte[] bytes, String failureMessage) throws IOException {
@@ -1999,13 +2758,30 @@ public final class ProjectStore {
         output.flush();
     }
 
+    private boolean needsCaptureConfirmation(JSONObject record) throws JSONException {
+        if (record.has("projectId")) return false;
+        Uri source = Uri.parse(record.optString("projectUri"));
+        return isWorkingProject(source) || needsCaptureConfirmation(record, captureRoute(source, legacyArchiveRoutes()));
+    }
+
+    private boolean needsCaptureConfirmation(JSONObject record, CaptureRoute route) {
+        return !record.has("projectId") && isWorkingProject(route.project())
+                && (route.importedId() == null || (record.optString("captureId").startsWith("capture-watch-")
+                        && !record.has("receivedSha256")));
+    }
+
     /** Caller holds CAPTURE_LOCK across this merge and the following atomic write. */
-    private JSONObject mergeCaptureJournal(File file, JSONObject next, boolean finalizing) throws IOException, JSONException {
+    private JSONObject mergeCaptureJournal(File file, JSONObject next, Digest received) throws IOException, JSONException {
         File path = journalFile(file);
-        if (!path.exists() && !new File(path.getPath() + ".bak").exists()) return next;
+        if (!hasJournal(path)) return next;
         JSONObject previous = readLocalJson(path);
         verifyJournalIdentity(previous, next);
-        if (!finalizing && previous.optBoolean("finalized", false)) {
+        if (previous.optBoolean("finalized") && needsCaptureConfirmation(previous)) {
+            if (received != null && !next.has("projectId")) return previous;
+            throw new IOException("Review unsaved captures in Project storage to confirm the destination.");
+        }
+        next.remove("projectId");
+        if (!next.getBoolean("finalized") && previous.optBoolean("finalized", false)) {
             throw new IOException("This capture has already finalized. Its pending save was retained instead of restarting its journal.");
         }
         if (previous.has("markers")) {
@@ -2022,7 +2798,15 @@ public final class ProjectStore {
     }
 
     private JSONObject readCaptureJournalFile(File path) throws IOException, JSONException {
-        synchronized (CAPTURE_LOCK) { return readLocalJson(path); }
+        synchronized (CAPTURE_LOCK) {
+            JSONObject record = readLocalJson(path);
+            String name = record.getString("file");
+            if (!path.getName().equals(name + ".json") || !name.endsWith(extension(record.getString("kind")))
+                    || !captureId(new File(name)).equals(record.getString("captureId"))) {
+                throw new IOException("The pending capture journal does not match its original file.");
+            }
+            return record;
+        }
     }
 
     private JSONObject journal(Uri project, String entryId, String kind, File file, long startedAt,
@@ -2031,6 +2815,7 @@ public final class ProjectStore {
         result.put("schemaVersion", 1);
         result.put("captureId", captureId(file));
         result.put("projectUri", project.toString());
+        result.put("projectId", knownProjectId(project));
         result.put("entryId", entryId);
         result.put("kind", kind);
         result.put("file", file.getName());
@@ -2086,13 +2871,18 @@ public final class ProjectStore {
         }
     }
 
-    private JSONObject findMedia(JSONObject index, String captureId) throws JSONException {
+    private JSONObject findMedia(JSONObject index, String captureId, String expectedEntryId) throws JSONException, IOException {
         JSONArray entries = index.getJSONArray("entries");
         for (int i = 0; i < entries.length(); i++) {
-            JSONArray media = entries.getJSONObject(i).getJSONArray("media");
+            JSONObject entry = entries.getJSONObject(i);
+            JSONArray media = entry.getJSONArray("media");
             for (int j = 0; j < media.length(); j++) {
                 JSONObject item = media.getJSONObject(j);
-                if (captureId.equals(item.getString("id"))) return item;
+                if (!captureId.equals(item.getString("id"))) continue;
+                if (expectedEntryId != null && !expectedEntryId.equals(entry.getString("id"))) {
+                    throw new IOException("The indexed capture belongs to another entry. The pending original was retained.");
+                }
+                return item;
             }
         }
         return null;
@@ -2147,6 +2937,15 @@ public final class ProjectStore {
         }
     }
 
+    long reportedSize(Uri uri) {
+        String size = DocumentsContract.Document.COLUMN_SIZE;
+        try (Cursor cursor = resolver.query(uri, new String[]{size}, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst()) return -1;
+            int column = cursor.getColumnIndex(size);
+            return column < 0 || cursor.isNull(column) ? -1 : cursor.getLong(column);
+        }
+    }
+
     Uri createDocument(Uri parent, String mimeType, String name) throws IOException {
         try {
             Uri created = DocumentsContract.createDocument(resolver, parent, mimeType, name);
@@ -2167,13 +2966,23 @@ public final class ProjectStore {
         }
     }
 
+    void discardStagedCopy(Uri staged, String expectedName) throws IOException {
+        Document actual = document(staged);
+        if (actual.isDirectory() || !expectedName.equals(actual.name)) return;
+        try {
+            if (!DocumentsContract.deleteDocument(resolver, staged)) throw new IOException("The temporary media copy remains.");
+        } catch (RuntimeException failure) {
+            throw problem("Could not remove the temporary media copy", failure);
+        }
+    }
+
     private JSONObject readJson(Uri uri) throws IOException, JSONException {
-        return ProjectJson.parseObject(new String(readBytes(openInput(uri)), StandardCharsets.UTF_8));
+        return ProjectJson.parseObject(readBytes(openInput(uri)));
     }
 
     private JSONObject readLocalJson(File file) throws IOException, JSONException {
         try (InputStream input = new AtomicFile(file).openRead()) {
-            return ProjectJson.parseObject(new String(readBytes(input), StandardCharsets.UTF_8));
+            return ProjectJson.parseObject(readBytes(input));
         }
     }
 
@@ -2205,16 +3014,89 @@ public final class ProjectStore {
     }
 
     static byte[] readBytes(InputStream input) throws IOException {
-        try (InputStream owned = input; ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[16 * 1024];
+        return readBytes(input, null);
+    }
+
+    static byte[] readBytes(InputStream input, byte[] reference) throws IOException {
+        return readBytes(input, reference, false);
+    }
+
+    static boolean matchesBytes(InputStream input, byte[] expected) throws IOException {
+        return readBytes(input, expected, true) == expected;
+    }
+
+    private static byte[] readBytes(InputStream input, byte[] reference, boolean compareOnly) throws IOException {
+        try (InputStream owned = input) {
+            int blockSize = compareOnly ? Math.max(1, Math.min(JSON_BLOCK, reference.length)) : JSON_BLOCK;
+            byte[] buffer = new byte[blockSize];
+            byte[] expected = reference == null ? null : new byte[blockSize];
+            int matched = 0;
             int count;
-            while ((count = owned.read(buffer)) != -1) {
-                checkInterrupted();
-                if (output.size() + count > JSON_LIMIT) throw new IOException("The JSON file exceeds this beta's 32 MB limit.");
-                output.write(buffer, 0, count);
+            while ((count = readBlock(owned, buffer)) > 0) {
+                if (matched + count > JSON_LIMIT) throw new IOException("The JSON file exceeds this beta's 32 MB limit.");
+                if (reference != null && matched + count <= reference.length) {
+                    System.arraycopy(reference, matched, expected, 0, count);
+                    if (count < blockSize) System.arraycopy(buffer, count, expected, count, blockSize - count);
+                    if (Arrays.equals(buffer, expected)) {
+                        matched += count;
+                        if (count < blockSize) break;
+                        continue;
+                    }
+                }
+                if (compareOnly) return null;
+                return collectBytes(owned, reference, matched, buffer, count);
             }
-            return output.toByteArray();
+            if (reference == null) return new byte[0];
+            if (matched == reference.length) return reference;
+            return compareOnly ? null : Arrays.copyOf(reference, matched);
         }
+    }
+
+    private static int readBlock(InputStream input, byte[] buffer) throws IOException {
+        int count = 0;
+        while (count < buffer.length) {
+            int read = input.read(buffer, count, buffer.length - count);
+            checkInterrupted();
+            if (read < 0) break;
+            if (read == 0) throw new IOException("The project reader stopped returning data before reaching the end.");
+            count += read;
+        }
+        return count;
+    }
+
+    private static byte[] collectBytes(InputStream input, byte[] reference, int matched, byte[] block, int count)
+            throws IOException {
+        if (matched == 0 && count < block.length) return Arrays.copyOf(block, count);
+        List<byte[]> fullBlocks = new ArrayList<>();
+        int length = matched;
+        while (count == block.length) {
+            fullBlocks.add(block);
+            length += count;
+            block = new byte[JSON_BLOCK];
+            count = readBlock(input, block);
+            if (length + count > JSON_LIMIT) throw new IOException("The JSON file exceeds this beta's 32 MB limit.");
+        }
+        if (matched == 0 && count == 0 && fullBlocks.size() == 1) return fullBlocks.get(0);
+        byte[] result = new byte[length + count];
+        if (matched > 0) System.arraycopy(reference, 0, result, 0, matched);
+        int offset = matched;
+        for (byte[] part : fullBlocks) {
+            System.arraycopy(part, 0, result, offset, part.length);
+            offset += part.length;
+        }
+        System.arraycopy(block, 0, result, length, count);
+        return result;
+    }
+
+    private static String digestText(String text) throws IOException {
+        return digestBytes(ProjectJson.encode(text));
+    }
+
+    private static String digestBytes(byte[] input) throws IOException {
+        checkInterrupted();
+        byte[] result = ProjectArchive.sha256().digest(input);
+        checkInterrupted();
+        return ProjectArchive.hex(result);
     }
 
     static Digest digest(InputStream input) throws IOException {
@@ -2223,7 +3105,7 @@ public final class ProjectStore {
 
     static Digest digest(InputStream input, long limit) throws IOException {
         try (InputStream owned = input) {
-            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            MessageDigest sha = ProjectArchive.sha256();
             byte[] buffer = new byte[64 * 1024];
             long bytes = 0;
             int count;
@@ -2233,10 +3115,8 @@ public final class ProjectStore {
                 sha.update(buffer, 0, count);
                 bytes += count;
             }
-            StringBuilder hex = new StringBuilder();
-            for (byte value : sha.digest()) hex.append(String.format(Locale.US, "%02x", value & 0xff));
-            return new Digest(bytes, hex.toString());
-        } catch (NoSuchAlgorithmException impossible) { throw new IOException("SHA-256 is unavailable.", impossible); }
+            return new Digest(bytes, ProjectArchive.hex(sha.digest()));
+        }
     }
 
     private void validateCapture(Uri project, String entryId, String kind, File file,
@@ -2258,13 +3138,28 @@ public final class ProjectStore {
         if (!pendingDirectory.isDirectory() && !pendingDirectory.mkdirs()) throw new IOException("There is no space for a pending capture on this phone.");
     }
 
-    private File[] journalFiles() {
-        File[] files = pendingDirectory.listFiles((directory, name) -> name.startsWith("capture-")
-                && (name.endsWith(".json") || name.endsWith(".json.bak")));
-        if (files == null) return new File[0];
+    private static File[] listRecoveryFiles(File directory, FileFilter filter) throws IOException {
+        try {
+            File[] files = directory.listFiles(filter);
+            if (files != null) return files;
+            if (Files.notExists(directory.toPath())) return new File[0];
+        } catch (SecurityException denied) {
+            throw new IOException("Cannot inspect " + directory.getName() + " on this phone.", denied);
+        }
+        throw new IOException("Cannot inspect " + directory.getName() + " on this phone.");
+    }
+
+    private File[] pendingFiles() throws IOException {
+        return listRecoveryFiles(pendingDirectory, file -> file.getName().startsWith("capture-"));
+    }
+
+    private File[] journalFiles() throws IOException { return journalFiles(pendingFiles()); }
+
+    private File[] journalFiles(File[] files) {
         Map<String, File> bases = new LinkedHashMap<>();
         for (File file : files) {
             String name = file.getName();
+            if (!name.endsWith(".json") && !name.endsWith(".json.bak")) continue;
             if (name.endsWith(".bak")) name = name.substring(0, name.length() - 4);
             bases.put(name, new File(pendingDirectory, name));
         }
@@ -2304,7 +3199,7 @@ public final class ProjectStore {
     private static String folderName(String name) throws IOException {
         if (name == null) throw new IOException("Enter a project name.");
         String clean = name.trim();
-        if (clean.isEmpty() || clean.length() > 100 || clean.equals(".") || clean.equals("..")
+        if (clean.isEmpty() || clean.length() > MAX_PROJECT_NAME || clean.equals(".") || clean.equals("..")
                 || clean.matches(".*[\\\\/:*?\"<>|\\p{Cntrl}].*") || clean.endsWith(".")) {
             throw new IOException("Use a project name of 1–100 characters without slashes or filename punctuation.");
         }
@@ -2335,7 +3230,7 @@ public final class ProjectStore {
     private static String iso(long milliseconds) { return Instant.ofEpochMilli(milliseconds).toString(); }
 
     private static long parseInstant(String value) throws IOException {
-        try { return Instant.parse(value).toEpochMilli(); }
+        try { return ProjectTime.parse(value).toEpochMilli(); }
         catch (RuntimeException invalid) { throw new IOException("The project contains an invalid capture timestamp.", invalid); }
     }
 

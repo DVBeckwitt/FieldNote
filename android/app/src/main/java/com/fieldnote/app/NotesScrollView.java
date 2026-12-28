@@ -5,10 +5,12 @@ import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
 import android.view.ViewParent;
-import android.widget.ScrollView;
+import android.widget.FrameLayout;
+import android.widget.ListView;
 
 /** Native scrolling, with a downward panel drag only when the finger starts at the top. */
-public final class NotesScrollView extends ScrollView {
+public final class NotesScrollView extends FrameLayout {
+    final ListView entries;
     private final Runnable onDismiss;
     private final float dismissDistance;
     private final int touchSlop;
@@ -20,6 +22,13 @@ public final class NotesScrollView extends ScrollView {
 
     public NotesScrollView(Context context, Runnable onDismiss) {
         super(context);
+        entries = new ListView(context);
+        entries.setId(R.id.entry_list);
+        entries.setSaveEnabled(false);
+        entries.setItemsCanFocus(true);
+        entries.setDivider(null);
+        entries.setSelector(android.R.color.transparent);
+        addView(entries, new FrameLayout.LayoutParams(-1, -1));
         this.onDismiss = onDismiss;
         dismissDistance = 64 * getResources().getDisplayMetrics().density;
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
@@ -49,7 +58,7 @@ public final class NotesScrollView extends ScrollView {
             dragAttempted = dragAccepted = dragEnded = false;
             activeListener = null;
             invalidSequence = !isEnabled() || event.getPointerCount() != 1;
-            eligible = dismissEnabled && getScrollY() == 0 && !invalidSequence;
+            eligible = dismissEnabled && !entries.canScrollVertically(-1) && !invalidSequence;
             pointerId = event.getPointerId(0);
             downX = event.getRawX();
             downY = event.getRawY();

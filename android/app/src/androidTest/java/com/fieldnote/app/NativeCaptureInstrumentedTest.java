@@ -7,7 +7,9 @@ import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Instrumentation;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.ContentValues;
 import android.content.SharedPreferences;
@@ -28,6 +30,8 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.util.Log;
 import android.view.MotionEvent;
@@ -40,6 +44,7 @@ import android.widget.TextView;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.SeekBar;
+import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.VideoView;
 
@@ -66,6 +71,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -74,6 +80,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.Consumer;
 
@@ -104,12 +111,8 @@ public final class NativeCaptureInstrumentedTest {
         priorBookmarks = bookmarks.getAll();
         priorPreferences = preferences.getAll();
         assertTrue(preferences.edit().remove("dark_mode").remove("metadata_enabled").commit());
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.RECORD_AUDIO);
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.CAMERA);
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.ACCESS_COARSE_LOCATION);
-        instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.ACCESS_FINE_LOCATION);
-        if (Build.VERSION.SDK_INT >= 33)
-            instrumentation.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.POST_NOTIFICATIONS);
+        CaptureTestPermissions.grant(instrumentation, Manifest.permission.CAMERA,
+                Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION);
         TestDocumentsProvider.clearFailures();
         File base = TestDocumentsProvider.rootDirectory(context);
         assertTrue(base.isDirectory() || base.mkdirs());
@@ -135,13 +138,16 @@ public final class NativeCaptureInstrumentedTest {
         stopInlineCamera();
         await("background publication finishes before owned fixture cleanup", 30_000,
                 () -> !ProjectPublisher.snapshot().running);
-        if (notebook != null) notebook.close();
-        instrumentation.waitForIdleSync();
-        if (projectUri != null) deleteOwnPendingCaptures();
-        if (bookmarks != null) restore(bookmarks, priorBookmarks);
-        if (preferences != null) restore(preferences, priorPreferences);
-        if (fixtureRoot != null) deleteFixture(fixtureRoot);
-        TestDocumentsProvider.clearFailures();
+        try {
+            if (notebook != null) notebook.close();
+        } finally {
+            instrumentation.waitForIdleSync();
+            if (projectUri != null) deleteOwnPendingCaptures();
+            if (bookmarks != null) restore(bookmarks, priorBookmarks);
+            if (preferences != null) restore(preferences, priorPreferences);
+            if (fixtureRoot != null) deleteFixture(fixtureRoot);
+            TestDocumentsProvider.clearFailures();
+        }
         // Runtime grants are deliberately left on this isolated debug installation:
         // revocation can kill its in-process runner before subsequent tests complete.
     }
@@ -306,6 +312,16 @@ public final class NativeCaptureInstrumentedTest {
         openCameraFromCapture(120);
         awaitInlineVideoRecording();
         assertFalse("Standalone video must not start a competing narration recorder", RecordingService.isRecording());
+        List<String> updates = new ArrayList<>();
+        onNotebook(activity -> {
+            TextView status = activity.findViewById(InlineCamera.STATUS_ID);
+            updates.add(status.getText().toString());
+            status.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) { updates.add(s.toString()); }
+                @Override public void afterTextChanged(Editable editable) {}
+            });
+        });
         SystemClock.sleep(3200); // A bounded real clip, long enough to verify inline playback and pause.
         saveScreenshot("video-recording.png");
         onNotebook(activity -> assertTrue(activity.findViewById(InlineCamera.STOP_VIDEO_ID).performClick()));
@@ -322,11 +338,88 @@ public final class NativeCaptureInstrumentedTest {
         Uri original = store.mediaUri(projectUri, video.getString("path"));
         assertEncodedVideo(original);
         assertEncodedAudio(original);
+        assertTrue("The elapsed time should advance while filming " + updates, updates.size() >= 3);
+        for (int i = 1; i < updates.size(); i++)
+            assertNotEquals("Video timer rewrote the same status " + updates, updates.get(i - 1), updates.get(i));
+        assertTrue("The camera keeps the microphone status visible",
+                updates.stream().filter(text -> text.contains("mic audio")).distinct().count() >= 2);
         awaitNotebookReady();
         assertCapturePageOnly();
         openAllNotesFromRecent();
         openEntryFromAllNotes("Video");
         assertInlineVideoViewer();
+        verifyVideoRecovery(original);
+    }
+
+    private void verifyVideoRecovery(Uri source) throws Exception {
+        File video = store.newPendingFile("video");
+        File journal = new File(video.getPath() + ".json");
+        String owner = store.knownProjectId(projectUri);
+        try {
+            store.beginCapture(projectUri, "recovered-video", "video", video, System.currentTimeMillis(),
+                    new JSONObject().put("timeSource", "capture_request_wall_clock"));
+            try (InputStream input = context.getContentResolver().openInputStream(source)) {
+                Files.copy(input, video.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            assertTrue(store.reviewUnsavedCaptures(projectUri, owner).cameras().isEmpty());
+            store.releaseStoppedCapture(video);
+            InterruptedCamera reviewed = store.reviewUnsavedCaptures(projectUri, owner).cameras().get(0);
+            assertTrue(reviewed.durationMs() > 0);
+            Files.write(video.toPath(), new byte[]{0}, java.nio.file.StandardOpenOption.APPEND);
+            assertThrows(IOException.class, () -> store.recoverInterruptedCamera(reviewed));
+            try (java.io.RandomAccessFile changed = new java.io.RandomAccessFile(video, "rw")) {
+                changed.setLength(reviewed.original().bytes);
+            }
+            store.recoverInterruptedCamera(reviewed);
+            await("recovered video reaches its original project", 20_000,
+                    () -> !video.exists() && !journal.exists() && !ProjectPublisher.snapshot().running);
+            JSONObject saved = readEntry("recovered-video").getJSONArray("media").getJSONObject(0);
+            assertEquals("interrupted", saved.getString("status"));
+            assertEquals(reviewed.durationMs(), saved.getLong("durationMs"));
+            assertEquals(reviewed.original().hex, mediaDigest(saved));
+        } finally {
+            store.releaseStoppedCapture(video);
+            Files.deleteIfExists(video.toPath());
+            Files.deleteIfExists(journal.toPath());
+        }
+    }
+
+    @Test public void photoMetadataReadsStayOffTheGestureThread() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        AtomicReference<InlineCamera> camera = new AtomicReference<>();
+        CountDownLatch queried = new CountDownLatch(1);
+        AtomicReference<Thread> collector = new AtomicReference<>();
+        try {
+            onNotebook(activity -> {
+                Context observed = new ContextWrapper(activity) {
+                    @Override public Context getApplicationContext() { return this; }
+                    @Override public Intent registerReceiver(BroadcastReceiver receiver, android.content.IntentFilter filter) {
+                        if (receiver == null && filter.hasAction(Intent.ACTION_BATTERY_CHANGED)) {
+                            collector.set(Thread.currentThread());
+                            queried.countDown();
+                        }
+                        return super.registerReceiver(receiver, filter);
+                    }
+                };
+                camera.set(new InlineCamera(observed, new android.widget.FrameLayout(observed), new InlineCamera.Listener() {
+                    @Override public void onStateChanged(boolean busy, boolean recording) {}
+                    @Override public void onSaved() {}
+                    @Override public void onError(String message) {}
+                }));
+                camera.get().takePhoto(projectUri, UUID.randomUUID().toString());
+            });
+            assertTrue("Photo preparation must collect enabled metadata", queried.await(5, TimeUnit.SECONDS));
+            assertNotSame("System metadata queries must stay off the gesture thread",
+                    android.os.Looper.getMainLooper().getThread(), collector.get());
+        } finally {
+            InlineCamera isolated = camera.get();
+            if (isolated != null) {
+                onNotebook(activity -> isolated.close());
+                assertTrue("Camera staging worker must close",
+                        ((ExecutorService) readField(isolated, "io")).awaitTermination(5, TimeUnit.SECONDS));
+            }
+        }
     }
 
     @Test public void queuedLeftPhotosRemainLinkedWhenFingerIsReleasedImmediately() throws Exception {
@@ -339,14 +432,19 @@ public final class NativeCaptureInstrumentedTest {
         ownedEntryId = started.entryId;
         assertFalse(started.locked);
         final long[] elapsedAtRelease = new long[1];
+        AtomicReference<Object> firstJob = new AtomicReference<>();
         onNotebook(activity -> {
             recordTouch.send(MotionEvent.ACTION_MOVE, -120, 0);
-            assertTrue("First shutter request starts a real inline camera job",
-                    ((InlineCamera) readField(activity, "inlineCamera")).isBusy());
+            InlineCamera camera = (InlineCamera) readField(activity, "inlineCamera");
+            assertTrue("First shutter request starts a real inline camera job", camera.isBusy());
+            firstJob.set(readField(camera, "current"));
+            assertNotNull(firstJob.get());
             recordTouch.send(MotionEvent.ACTION_MOVE, 0, 0);
             GestureGuideView guide = (GestureGuideView) readField(activity, "gestureGuide");
             assertEquals("Returning to center clears capture approach progress", 0f, guide.getApproachProgress(), .01f);
+            preferences.edit().putBoolean("metadata_enabled", false).apply();
             recordTouch.send(MotionEvent.ACTION_MOVE, -120, 0);
+            preferences.edit().putBoolean("metadata_enabled", true).apply();
             assertHeldNarration(started);
             elapsedAtRelease[0] = RecordingService.snapshot().elapsedMs();
             // Release immediately after the second accepted shutter request, while the first job is still busy.
@@ -370,6 +468,13 @@ public final class NativeCaptureInstrumentedTest {
         assertTrue(Instant.parse(secondPhoto.getString("startedAt")).isAfter(Instant.parse(firstPhoto.getString("startedAt"))));
         assertRealJpeg(store.mediaUri(projectUri, firstPhoto.getString("path")));
         assertRealJpeg(store.mediaUri(projectUri, secondPhoto.getString("path")));
+        assertEquals("A queued photo cannot gain optional metadata after a later opt-in", "disabled",
+                secondPhoto.getJSONObject("metadata").getJSONObject("optionalMetadata").getString("status"));
+        byte[] retained = (byte[]) readField(firstJob.get(), "jpeg");
+        assertEquals("A completed job must release the full JPEG even while delayed callbacks still reference it",
+                0, retained == null ? 0 : retained.length);
+        assertNull("The finished camera job must release its preview", readField(firstJob.get(), "surfaceTexture"));
+        assertNull(readField(firstJob.get(), "characteristics"));
         JSONObject audio = findMedia(index, "audio");
         assertNotNull(audio);
         assertEquals(started.startedAt, Instant.parse(audio.getString("startedAt")).toEpochMilli());
@@ -396,6 +501,95 @@ public final class NativeCaptureInstrumentedTest {
         assertFalse(RecordingService.isBusy());
     }
 
+    @Test public void unfinishedProjectNameSurvivesRecreationUntilCancelled() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        String draft = "Transect 4 – west approach";
+        onNotebook(activity -> {
+            assertTrue(activity.findViewById(R.id.new_project_button).performClick());
+            AlertDialog dialog = (AlertDialog) readField(activity, "projectNameDialog");
+            EditText name = dialog.findViewById(R.id.project_name_input);
+            name.setText(draft);
+            name.setSelection(9, 10);
+        });
+        notebook.recreate();
+        awaitNotebookReady();
+        onNotebook(activity -> {
+            AlertDialog dialog = (AlertDialog) readField(activity, "projectNameDialog");
+            assertNotNull("An unfinished project name must remain available after rotation", dialog);
+            assertTrue(dialog.isShowing());
+            EditText name = dialog.findViewById(R.id.project_name_input);
+            assertEquals(draft, name.getText().toString());
+            assertEquals(9, name.getSelectionStart());
+            assertEquals(10, name.getSelectionEnd());
+            activity.onNewIntent(RecordingShortcuts.recordIntent(context));
+            assertEquals(0, readField(activity, "quickMode"));
+            dialog.cancel();
+        });
+        notebook.recreate();
+        awaitNotebookReady();
+        onNotebook(activity -> assertNull("Cancel discards the name", readField(activity, "projectNameDialog")));
+        assertEquals(projectUri, store.currentProject());
+        assertFalse(RecordingService.isBusy());
+    }
+
+    @Test public void choosingAFolderDuringRefreshKeepsTheProjectName() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        String draft = "Winter transect";
+        onNotebook(activity -> {
+            activity.findViewById(R.id.new_project_button).performClick();
+            AlertDialog dialog = (AlertDialog) readField(activity, "projectNameDialog");
+            ((EditText) dialog.findViewById(R.id.project_name_input)).setText(draft);
+        });
+        recreateWithPendingCapture(null, () -> onNotebook(activity -> {
+            AlertDialog dialog = (AlertDialog) readField(activity, "projectNameDialog");
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).performClick();
+            assertTrue("An unavailable folder picker must keep the name editable", dialog.isShowing());
+            assertEquals(draft, ((EditText) dialog.findViewById(R.id.project_name_input)).getText().toString());
+        }));
+        onNotebook(activity -> ((AlertDialog) readField(activity, "projectNameDialog")).cancel());
+    }
+
+    @Test public void cancellingTheFolderPickerReturnsToTheProjectName() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        String draft = "Dune 7 – east";
+        Instrumentation.ActivityMonitor monitor = new Instrumentation.ActivityMonitor() {
+            @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                if (!Intent.ACTION_OPEN_DOCUMENT_TREE.equals(intent.getAction())) return null;
+                return new Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null);
+            }
+        };
+        instrumentation.addMonitor(monitor);
+        try {
+            onNotebook(activity -> activity.findViewById(R.id.new_project_button).performClick());
+            instrumentation.waitForIdleSync();
+            onNotebook(activity -> {
+                AlertDialog dialog = (AlertDialog) readField(activity, "projectNameDialog");
+                EditText name = dialog.findViewById(R.id.project_name_input);
+                name.setText(draft);
+                name.setSelection(3, 6);
+                assertTrue(dialog.getButton(AlertDialog.BUTTON_NEUTRAL).performClick());
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).performClick();
+            });
+            instrumentation.waitForIdleSync();
+            assertEquals(1, monitor.getHits());
+            onNotebook(activity -> {
+                AlertDialog dialog = (AlertDialog) readField(activity, "projectNameDialog");
+                assertNotNull("A cancelled folder choice keeps the unsaved name", dialog);
+                assertTrue(dialog.isShowing());
+                EditText name = dialog.findViewById(R.id.project_name_input);
+                assertEquals(draft, name.getText().toString());
+                assertEquals(3, name.getSelectionStart());
+                assertEquals(6, name.getSelectionEnd());
+                dialog.cancel();
+            });
+        } finally { instrumentation.removeMonitor(monitor); }
+        assertEquals(projectUri, store.currentProject());
+    }
+
     @Test public void headerCreatesAndSelectsProjectUsingDefaultFolder() throws Exception {
         Uri folder = DocumentsContract.buildTreeDocumentUri(projectUri.getAuthority(),
                 DocumentsContract.getTreeDocumentId(projectUri));
@@ -420,6 +614,10 @@ public final class NativeCaptureInstrumentedTest {
         try {
             await("the create dialog accepts a name directly", 5_000, () -> performDialogAction(
                     context.getPackageName() + ":id/project_name_input", AccessibilityNodeInfo.ACTION_SET_TEXT, input));
+            onNotebook(activity -> {
+                activity.onNewIntent(RecordingShortcuts.recordIntent(context));
+                assertEquals("Naming a new project cannot arm a delayed recording", 0, readField(activity, "quickMode"));
+            });
             await("the create button uses the default folder", 5_000, () -> performDialogAction(
                     "android:id/button1", AccessibilityNodeInfo.ACTION_CLICK, null));
         } finally {
@@ -445,11 +643,52 @@ public final class NativeCaptureInstrumentedTest {
         assertCapturePageOnly();
     }
 
+    @Test public void finishPromptCannotCloseOrRepairAReplacementNotebook() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        JSONObject original = store.readProject(projectUri);
+        onNotebook(activity -> assertTrue(activity.findViewById(R.id.finish_project_button).performClick()));
+        File directory = new File(fixtureRoot, "Native capture integration");
+        File index = new File(directory, "index.json");
+        File pending = new File(directory, "index.pending.json");
+        JSONObject replacement = original.put("id", UUID.randomUUID().toString()).put("name", "Other notebook");
+        byte[] base = replacement.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] newer = replacement.put("revision", replacement.getLong("revision") + 1).put("name", "Keep my changes")
+                .toString().getBytes(StandardCharsets.UTF_8);
+        Files.write(index.toPath(), base);
+        Files.write(pending.toPath(), newer);
+        onNotebook(activity -> {
+            List<?> prompts = (List<?>) readField(activity, "prompts");
+            assertEquals(1, prompts.size());
+            AlertDialog prompt = (AlertDialog) prompts.get(0);
+            assertTrue(prompt.getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        });
+        await("finish reports that the project changed", 10_000, () -> {
+            AtomicBoolean finished = new AtomicBoolean();
+            onNotebook(activity -> {
+                List<?> prompts = (List<?>) readField(activity, "prompts");
+                finished.set(!((Boolean) readField(activity, "projectOperation")) && prompts.size() == 1);
+            });
+            return finished.get();
+        });
+        assertEquals(projectUri, store.currentProject());
+        assertArrayEquals(base, Files.readAllBytes(index.toPath()));
+        assertArrayEquals(newer, Files.readAllBytes(pending.toPath()));
+        onNotebook(activity -> {
+            AlertDialog prompt = (AlertDialog) ((List<?>) readField(activity, "prompts")).get(0);
+            assertTrue(containsText(prompt.getWindow().getDecorView(), "different project"));
+        });
+    }
+
     @Test public void headerFinishClosesAndReopensTheSameFolderWithoutCreatingAnArchive() throws Exception {
         String text = "Keep this note in its project folder";
         store.saveText(projectUri, UUID.randomUUID().toString(), text, new JSONObject(), new JSONArray());
-        store.setDefaultFolder(DocumentsContract.buildTreeDocumentUri(projectUri.getAuthority(),
-                DocumentsContract.getTreeDocumentId(projectUri)));
+        Uri parent = DocumentsContract.buildTreeDocumentUri(projectUri.getAuthority(),
+                DocumentsContract.getTreeDocumentId(projectUri));
+        store.setDefaultFolder(parent);
+        Uri sibling = store.createWorkingProject(parent, "Native capture integration");
+        assertNotEquals(projectUri, sibling);
+        store.setCurrentProject(projectUri);
         notebook = ActivityScenario.launch(MainActivity.class);
         awaitNotebookReady();
         assertEquals(0, projectArchives().length);
@@ -485,7 +724,8 @@ public final class NativeCaptureInstrumentedTest {
                     "android:id/button1", AccessibilityNodeInfo.ACTION_CLICK, null));
             onNotebook(activity -> assertTrue(activity.findViewById(R.id.project_title).performClick()));
             await("the finished folder can be reopened from Projects", 5_000,
-                    () -> chooseFinishedProject("Native capture integration"));
+                    () -> chooseFinishedProject("Native capture integration\n"
+                            + DocumentsContract.getDocumentId(projectUri).replace(':', '/')));
         } finally {
             info.flags = previousFlags;
             instrumentation.getUiAutomation().setServiceInfo(info);
@@ -539,6 +779,155 @@ public final class NativeCaptureInstrumentedTest {
                 return false;
             } finally { for (AccessibilityNodeInfo node : nodes) node.recycle(); }
         } finally { root.recycle(); }
+    }
+
+    @Test public void projectPickerSurvivesTheFocusHandoffAfterAConfirmation() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecordWindowFocus(true);
+        AtomicReference<ExecutorService> io = new AtomicReference<>();
+        try {
+            onNotebook(activity -> {
+                io.set((ExecutorService) readField(activity, "io"));
+                activity.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            });
+            awaitRecordWindowFocus(false);
+            onNotebook(activity -> assertTrue(activity.findViewById(R.id.project_title).performClick()));
+            io.get().submit(() -> {}).get(10, TimeUnit.SECONDS);
+            instrumentation.waitForIdleSync();
+            onNotebook(activity -> assertTrue("Do not place a dialog behind another window",
+                    ((List<?>) readField(activity, "prompts")).isEmpty()));
+        } finally {
+            onNotebook(activity -> activity.getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE));
+        }
+        await("the requested project picker opens once the window is ready", 5_000, () -> {
+            AtomicBoolean open = new AtomicBoolean();
+            onNotebook(activity -> {
+                List<?> prompts = (List<?>) readField(activity, "prompts");
+                open.set(prompts.size() == 1 && ((AlertDialog) prompts.get(0)).getListView() != null);
+            });
+            return open.get();
+        });
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        awaitRecordWindowFocus(true);
+        assertEquals(projectUri, store.currentProject());
+    }
+
+    @Test public void delayedProjectPickerCannotReappearAfterOpeningSettings() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecordWindowFocus(true);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<ExecutorService> io = new AtomicReference<>();
+        onNotebook(activity -> io.set((ExecutorService) readField(activity, "io")));
+        var blocked = io.get().submit(() -> release.await(10, TimeUnit.SECONDS));
+        try {
+            onNotebook(activity -> {
+                assertTrue(activity.findViewById(R.id.project_title).performClick());
+                assertTrue(activity.findViewById(R.id.settings_button).performClick());
+            });
+            awaitRecordWindowFocus(false);
+        } finally { release.countDown(); }
+        assertTrue(blocked.get(5, TimeUnit.SECONDS));
+        io.get().submit(() -> {}).get(10, TimeUnit.SECONDS);
+        onSettingsDialog(AlertDialog::dismiss);
+        awaitRecordWindowFocus(true);
+        instrumentation.waitForIdleSync();
+        onNotebook(activity -> assertTrue("Changing screens supersedes a pending picker",
+                ((List<?>) readField(activity, "prompts")).isEmpty()));
+        openAndClosePicker(io.get(), false);
+    }
+
+    @Test public void delayedProjectPickerCannotCoverAStandaloneVideo() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecordWindowFocus(true);
+        AtomicReference<ExecutorService> io = new AtomicReference<>();
+        onNotebook(activity -> io.set((ExecutorService) readField(activity, "io")));
+        CountDownLatch release = new CountDownLatch(1);
+        var barrier = io.get().submit(() -> release.await(20, TimeUnit.SECONDS));
+        try {
+            onNotebook(activity -> {
+                assertTrue(activity.findViewById(R.id.project_title).performClick());
+                assertTrue(activity.findViewById(R.id.record_button).performAccessibilityAction(R.id.mic_video_action, null));
+            });
+            awaitInlineVideoRecording();
+        } finally { release.countDown(); }
+        assertTrue(barrier.get(5, TimeUnit.SECONDS));
+        io.get().submit(() -> {}).get(10, TimeUnit.SECONDS);
+        AtomicBoolean covered = new AtomicBoolean();
+        onNotebook(activity -> {
+            covered.set(!((List<?>) readField(activity, "prompts")).isEmpty());
+            assertTrue(activity.findViewById(InlineCamera.STOP_VIDEO_ID).performClick());
+        });
+        await("standalone video capture closes", 20_000, this::inlineCameraIdle);
+        assertFalse("The picker would obscure the video stop button", covered.get());
+    }
+
+    @Test public void unreadableBookmarksDoNotStrandTheProjectPicker() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecordWindowFocus(true);
+        String initial = bookmarks.getString("projects", null);
+        AtomicReference<ExecutorService> io = new AtomicReference<>();
+        try {
+            assertTrue(bookmarks.edit().putInt("projects", 42).commit());
+            onNotebook(activity -> {
+                io.set((ExecutorService) readField(activity, "io"));
+                assertTrue(activity.findViewById(R.id.project_title).performClick());
+            });
+            io.get().submit(() -> {}).get(10, TimeUnit.SECONDS);
+            onNotebook(activity -> assertNull("Picker must finish even after a failed load", readField(activity, "projectListLoad")));
+            assertEquals(42, bookmarks.getInt("projects", 0));
+        } finally { assertTrue(bookmarks.edit().putString("projects", initial).commit()); }
+        openAndClosePicker(io.get(), false);
+    }
+
+    @Test public void repeatedProjectPickerTapsOpenOneListAndBackReturnsToTheNotebook() throws Exception {
+        boolean benchmark = "true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteBenchmark"));
+        if (benchmark) {
+            Uri tree = DocumentsContract.buildTreeDocumentUri(TestDocumentsProvider.AUTHORITY, "root:" + fixtureRoot.getName());
+            for (int i = 0; i < 8; i++) {
+                Uri project = store.createWorkingProject(tree, "Large notebook " + i);
+                seedNotes(project, 1000, true);
+                store.readProject(project);
+            }
+            store.setCurrentProject(projectUri);
+        }
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        AtomicReference<ExecutorService> io = new AtomicReference<>();
+        onNotebook(activity -> io.set((ExecutorService) readField(activity, "io")));
+        io.get().submit(() -> {}).get(10, TimeUnit.SECONDS);
+        if (benchmark) {
+            JSONArray samples = new JSONArray();
+            for (int i = 0; i < 7; i++) samples.put(openAndClosePicker(io.get(), false));
+            reportTiming("projectListNs", samples);
+        }
+        openAndClosePicker(io.get(), true);
+        assertEquals(projectUri, store.currentProject());
+    }
+
+    private long openAndClosePicker(ExecutorService io, boolean repeat) throws Exception {
+        AtomicReference<Long> start = new AtomicReference<>();
+        onNotebook(activity -> {
+            View selector = activity.findViewById(R.id.project_title);
+            start.set(System.nanoTime());
+            assertTrue(selector.performClick());
+            if (repeat) assertTrue(selector.performClick());
+        });
+        long elapsed = io.submit(System::nanoTime).get(15, TimeUnit.SECONDS) - start.get();
+        instrumentation.waitForIdleSync();
+        await("the picker holds focus", 5_000, () -> !notebookFocused());
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        await("one Back returns to the notebook", 5_000, this::notebookFocused);
+        return elapsed;
+    }
+
+    private boolean notebookFocused() {
+        AtomicBoolean focused = new AtomicBoolean();
+        onNotebook(activity -> focused.set(activity.hasWindowFocus()));
+        return focused.get();
     }
 
     @Test public void headerFilesButtonOffersWorkingFolderWithoutReplacingRecord() throws Exception {
@@ -809,8 +1198,10 @@ public final class NativeCaptureInstrumentedTest {
     }
 
     @Test public void settingsButtonTapDuringHeldNarrationCannotStealItsRelease() throws Exception {
+        File older = olderRecording();
         notebook = ActivityScenario.launch(MainActivity.class);
         awaitNotebookReady();
+        awaitOlderSaveStatus();
         onNotebook(activity -> {
             beginRootRecordTouch(activity);
             recordTouch.send(MotionEvent.ACTION_DOWN, 0, 0);
@@ -820,8 +1211,10 @@ public final class NativeCaptureInstrumentedTest {
         RecordingService.Snapshot started = RecordingService.snapshot();
         ownedEntryId = started.entryId;
         onNotebook(activity -> recordTouch.tapSecondPointer(activity.findViewById(R.id.settings_button)));
+        onNotebook(activity -> recordTouch.tapSecondPointer(activity.findViewById(R.id.record_status)));
         onNotebook(activity -> {
             assertNull("Settings cannot take window focus from a microphone hold", readField(activity, "settingsDialog"));
+            assertTrue(older.isFile());
             assertHeldNarration(started);
             recordTouch.send(MotionEvent.ACTION_UP, 0, 0);
         });
@@ -841,6 +1234,270 @@ public final class NativeCaptureInstrumentedTest {
         mic.getLocationOnScreen(button);
         recordTouch = new TouchPath(root, button[0] - origin[0] + mic.getWidth() / 2f,
                 button[1] - origin[1] + mic.getHeight() / 2f);
+    }
+
+    @Test public void viewerResolvesClipsTogetherAndIsolatesAMissingOriginal() throws Exception {
+        boolean benchmark = "true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteBenchmark"));
+        File directory = new File(fixtureRoot, "Native capture integration/media");
+        File source = new File(fixtureRoot, "speech.m4a");
+        try (InputStream input = instrumentation.getContext().getAssets().open("spoken-aac-stereo.m4a")) {
+            Files.copy(input, source.toPath());
+        }
+        ProjectStore.Digest digest = ProjectStore.digest(Files.newInputStream(source.toPath()));
+        WorkingProjectFiles files = new WorkingProjectFiles(store);
+        var previous = files.readCopy(projectUri);
+        JSONObject index = ProjectJson.copyObject(previous.index);
+        JSONArray media = new JSONArray();
+        int missing = 5;
+        for (int i = 0; i < 16; i++) {
+            String name = "clip-" + i + ".m4a";
+            if (i != missing) Files.copy(source.toPath(), new File(directory, name).toPath());
+            Instant start = Instant.ofEpochSecond(1_700_000_000L + i * 6);
+            media.put(new JSONObject().put("id", "clip-" + i).put("kind", "audio").put("filename", name)
+                    .put("path", "media/" + name).put("bytes", digest.bytes).put("sha256", digest.hex)
+                    .put("startedAt", start.toString()).put("endedAt", start.plusSeconds(6).toString()).put("durationMs", 6000)
+                    .put("status", "complete").put("metadata", new JSONObject()));
+        }
+        media.getJSONObject(0).getJSONObject("metadata").put("encodedDurationMs", 5000);
+        media.getJSONObject(1).getJSONObject("metadata").put("encodedDurationMs", "999999");
+        media.getJSONObject(2).getJSONObject("metadata").put("encodedDurationMs", 6218);
+        if (benchmark) for (int i = 0; i < 240; i++)
+            assertTrue(new File(directory, "other-" + i + ".bin").createNewFile());
+        index.getJSONArray("entries").put(new JSONObject().put("id", "clips").put("title", "Observations")
+                .put("createdAt", media.getJSONObject(0).getString("startedAt")).put("media", media));
+        index.put("revision", index.getLong("revision") + 1);
+        files.writeIndex(projectUri, previous, files.prepare(index));
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        AtomicInteger listings = TestDocumentsProvider.monitorMediaListings(projectUri, 0);
+        long start = SystemClock.elapsedRealtime();
+        openRecentEntry();
+        awaitViewerLoads();
+        if (benchmark) {
+            Bundle result = new Bundle();
+            result.putLong("clipOpenMs", SystemClock.elapsedRealtime() - start);
+            result.putInt("mediaListings", listings.get());
+            instrumentation.sendStatus(0, result);
+        }
+        onEntryViewer(viewer -> {
+            for (int i = 0; i < 3; i++) {
+                SeekBar seek = mediaCard(viewer, "clip-" + i).findViewById(EntryViewer.AUDIO_SEEK_ID);
+                assertEquals("The timeline covers all valid markers and ignores malformed durations",
+                        i == 2 ? 6218 : 6000, seek.getMax());
+            }
+            for (int i = 0; i < media.length(); i++) {
+                View card = mediaCard(viewer, "clip-" + i);
+                assertEquals(i != missing, card.findViewById(EntryViewer.AUDIO_PLAY_ID).isEnabled());
+                if (i == missing) assertTrue(containsText(card, "Unable to open this original"));
+            }
+            viewer.dismiss();
+        });
+        assertEquals("All 16 clips share a directory listing", 1, listings.get());
+        Files.copy(source.toPath(), new File(directory, "clip-" + missing + ".m4a").toPath());
+        AtomicInteger interrupted = TestDocumentsProvider.monitorMediaListings(projectUri, 1);
+        openRecentEntry();
+        awaitViewerLoads();
+        onEntryViewer(viewer -> {
+            assertTrue(containsText(mediaCard(viewer, "clip-0"), "Unable to open this original"));
+            assertTrue(containsText(mediaCard(viewer, "clip-15"), "Unable to open this original"));
+            viewer.dismiss();
+        });
+        assertEquals("An offline provider does not trigger a walk per clip", 1, interrupted.get());
+        openRecentEntry();
+        awaitViewerLoads();
+        onEntryViewer(viewer -> assertTrue(mediaCard(viewer, "clip-" + missing)
+                .findViewById(EntryViewer.AUDIO_PLAY_ID).isEnabled()));
+        assertEquals("Reopening the entry checks the folder again", 2, interrupted.get());
+    }
+
+    private void awaitViewerLoads() throws Exception {
+        AtomicReference<ExecutorService> decoder = new AtomicReference<>();
+        onEntryViewer(viewer -> decoder.set((ExecutorService) readField(viewer, "io")));
+        decoder.get().submit(() -> {}).get(10, TimeUnit.SECONDS);
+        instrumentation.waitForIdleSync();
+    }
+
+    @Test public void photoHeavyEntryOnlyOpensNearbyOriginalsAndReloadsWhenScrollingBack() throws Exception {
+        String[] ids = new String[16];
+        String entry = UUID.randomUUID().toString();
+        long start = System.currentTimeMillis() - ids.length;
+        Bitmap source = Bitmap.createBitmap(720, 480, Bitmap.Config.ARGB_8888);
+        String lastPath = null;
+        try {
+            for (int i = 0; i < ids.length; i++) {
+                File photo = store.newPendingFile("photo");
+                source.eraseColor(android.graphics.Color.rgb(12 * i, 45, 100));
+                try (FileOutputStream output = new FileOutputStream(photo)) {
+                    assertTrue(source.compress(Bitmap.CompressFormat.JPEG, 90, output));
+                }
+                JSONObject media = store.saveCapture(projectUri, entry, "photo", photo,
+                        start + i, start + i, new JSONObject(), "complete");
+                ids[i] = media.getString("id");
+                lastPath = media.getString("path");
+            }
+        } finally { source.recycle(); }
+        AtomicInteger lastReads = TestDocumentsProvider.monitorReads(store.mediaUri(projectUri, lastPath), 0);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openRecentEntry();
+        awaitPhotoPreview(ids[0]);
+        awaitViewerLoads();
+        String last = ids[ids.length - 1];
+        onEntryViewer(viewer -> {
+            int loaded = 0, bytes = 0;
+            for (String id : ids) {
+                ImageView image = mediaCard(viewer, id).findViewById(EntryViewer.PHOTO_ID);
+                if (image.getDrawable() instanceof BitmapDrawable drawable) {
+                    loaded++;
+                    bytes += drawable.getBitmap().getAllocationByteCount();
+                }
+            }
+            if ("true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteBenchmark"))) {
+                Bundle result = new Bundle();
+                result.putInt("photoPreviews", loaded);
+                result.putInt("photoBitmapBytes", bytes);
+                instrumentation.sendStatus(0, result);
+            }
+            assertEquals("Opening the note must not fetch its distant last image", 0, lastReads.get());
+            assertTrue(loaded > 0 && loaded < ids.length);
+            ScrollView scroll = (ScrollView) mediaCard(viewer, last).getParent().getParent();
+            scroll.scrollTo(0, scroll.getChildAt(0).getHeight());
+        });
+        awaitPhotoPreview(last);
+        assertTrue(lastReads.get() > 0);
+        onEntryViewer(viewer -> {
+            View first = mediaCard(viewer, ids[0]);
+            assertNull("A distant preview releases its bitmap", ((ImageView) first.findViewById(EntryViewer.PHOTO_ID)).getDrawable());
+            ((ScrollView) first.getParent().getParent()).scrollTo(0, 0);
+        });
+        awaitPhotoPreview(ids[0]);
+        onEntryViewer(viewer -> {
+            ImageView image = mediaCard(viewer, last).findViewById(EntryViewer.PHOTO_ID);
+            assertNull(image.getDrawable());
+            viewer.dismiss();
+        });
+    }
+
+    private void awaitPhotoPreview(String id) throws Exception {
+        await("scrolling loads the requested photo preview", 10_000, () -> {
+            AtomicBoolean ready = new AtomicBoolean();
+            onEntryViewer(viewer -> {
+                ImageView image = mediaCard(viewer, id).findViewById(EntryViewer.PHOTO_ID);
+                ready.set(image.getDrawable() instanceof BitmapDrawable);
+            });
+            return ready.get();
+        });
+    }
+
+    @Test public void notesSearchAndResultsStayVisibleAboveACompactKeyboard() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openAllNotesFromRecent();
+        setNotesQuery("oldest");
+        onNotebook(activity -> {
+            ViewGroup root = (ViewGroup) readField(activity, "root");
+            EditText search = root.findViewById(R.id.notes_search);
+            View results = root.findViewById(R.id.notes_scroll);
+            assertTrue(search.requestFocus());
+            float density = activity.getResources().getDisplayMetrics().density;
+            int width = root.getWidth();
+            for (int dp : new int[]{144, 240, 530}) {
+                int height = Math.round(dp * density) + root.getPaddingTop() + root.getPaddingBottom();
+                root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+                root.layout(0, 0, width, height);
+                Rect field = new Rect(0, 0, search.getWidth(), search.getHeight());
+                Rect list = new Rect(0, 0, results.getWidth(), results.getHeight());
+                root.offsetDescendantRectToMyCoords(search, field);
+                root.offsetDescendantRectToMyCoords(results, list);
+                assertTrue("Search fits above the keyboard: " + field, field.top >= root.getPaddingTop()
+                        && field.height() >= 48 * density && field.bottom <= height - root.getPaddingBottom());
+                assertTrue("Search leaves room to scroll through matches: " + list, list.top >= field.bottom
+                        && list.height() >= 48 * density && list.bottom <= height - root.getPaddingBottom());
+                assertEquals("oldest", search.getText().toString());
+                assertTrue(containsText(results, "Trial 0"));
+            }
+            for (int id : new int[]{R.id.close_notes, R.id.markers_filter, R.id.project_title, R.id.settings_button})
+                assertTrue("Closing the keyboard restores all actions", root.findViewById(id).isShown());
+            root.requestLayout();
+        });
+    }
+
+    @Test public void shortCapturePageKeepsTheMicrophoneAndActionsReachable() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        onNotebook(activity -> {
+            View page = (View) readField(activity, "capturePage");
+            float density = activity.getResources().getDisplayMetrics().density;
+            int width = Math.round(280 * density);
+            for (int dp : new int[]{260, 220, 580}) {
+                int height = Math.round(dp * density);
+                page.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+                page.layout(0, 0, width, height);
+                int bottom = 0;
+                for (int id : new int[]{R.id.record_status, R.id.record_button, R.id.record_title,
+                        R.id.add_marker, R.id.recent_note_card}) {
+                    View control = page.findViewById(id);
+                    String name = activity.getResources().getResourceEntryName(id);
+                    Rect bounds = new Rect(0, 0, control.getWidth(), control.getHeight());
+                    ((ViewGroup) page).offsetDescendantRectToMyCoords(control, bounds);
+                    assertTrue(name + " is present at " + dp + "dp: " + bounds,
+                            control.isShown() && !bounds.isEmpty());
+                    assertTrue(name + " fits below the previous control: " + bounds,
+                            bounds.top >= bottom && bounds.bottom <= height);
+                    if (id == R.id.record_button || id == R.id.add_marker || id == R.id.recent_note_card)
+                        assertTrue(name + " is a full touch target: " + bounds,
+                                bounds.width() >= 48 * density && bounds.height() >= 48 * density);
+                    bottom = bounds.bottom;
+                }
+            }
+            assertTrue("Growing the window restores the preview", page.findViewById(R.id.recent_note_preview).isShown());
+            assertTrue("Growing the window restores the hint", ((View) readField(activity, "recordHelp")).isShown());
+            page.requestLayout();
+        });
+    }
+
+    @Test public void unchangedRecorderEventsDoNotRewriteIdleControls() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        await("project publication settles", 10_000, () -> !ProjectPublisher.snapshot().running);
+        onNotebook(activity -> {
+            BroadcastReceiver receiver = (BroadcastReceiver) readField(activity, "recordingReceiver");
+            Intent event = new Intent(RecordingService.ACTION_STATE);
+            receiver.onReceive(activity, event);
+            AtomicInteger changes = new AtomicInteger();
+            TextWatcher watcher = countTextChanges(changes);
+            TextView[] controls = {activity.findViewById(R.id.record_status), activity.findViewById(R.id.record_title),
+                    activity.findViewById(R.id.add_marker), (TextView) readField(activity, "recordHelp")};
+            for (TextView control : controls) control.addTextChangedListener(watcher);
+            receiver.onReceive(activity, event);
+            for (TextView control : controls) control.removeTextChangedListener(watcher);
+            assertEquals(0, changes.get());
+            assertRecordingTick(activity, false);
+        });
+    }
+
+    private static TextWatcher countTextChanges(AtomicInteger changes) {
+        return new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { changes.incrementAndGet(); }
+            @Override public void afterTextChanged(Editable editable) {}
+        };
+    }
+
+    private static void assertRecordingTick(MainActivity activity, boolean expected) {
+        Handler main = (Handler) readField(activity, "main");
+        Runnable tick = (Runnable) readField(activity, "ticker");
+        boolean scheduled;
+        if (Build.VERSION.SDK_INT >= 29) scheduled = main.hasCallbacks(tick);
+        else {
+            StringBuilder queue = new StringBuilder();
+            main.dump(new android.util.StringBuilderPrinter(queue), "");
+            scheduled = queue.indexOf(tick.getClass().getName()) >= 0;
+        }
+        assertEquals("Only active capture requires periodic recorder updates", expected, scheduled);
     }
 
     @Test public void recordingControlsFitWithMultiLineRecentNote() throws Exception {
@@ -865,22 +1522,27 @@ public final class NativeCaptureInstrumentedTest {
     }
 
     @Test public void notesPanelFollowsFingerAndReversesBeforeSettling() throws Exception {
+        assertTrue(preferences.edit().putBoolean("shake_recording_enabled", true).commit());
         JSONObject metadata = MetadataCollector.snapshot(context);
         for (int i = 0; i < 3; i++)
             store.saveText(projectUri, UUID.randomUUID().toString(),
                     "Panel motion note " + i + "\nA saved observation for native drag coverage.", metadata);
         notebook = ActivityScenario.launch(MainActivity.class);
         awaitNotebookReady();
+        awaitRecordWindowFocus(true);
         final TouchPath[] opening = new TouchPath[1];
         final float[] firstOpeningPosition = new float[1];
         onNotebook(activity -> {
             View sheet = activity.findViewById(R.id.notes_sheet);
             View pages = activity.findViewById(R.id.capture_pages);
             float density = activity.getResources().getDisplayMetrics().density;
+            MotionCaptureControls motion = (MotionCaptureControls) readField(activity, "motionControls");
+            if (motion.isAvailable()) assertTrue("Shake is active on Record", motion.isRunning());
             opening[0] = recentCardTouch(activity);
             opening[0].send(MotionEvent.ACTION_DOWN, 0, 0);
             opening[0].send(MotionEvent.ACTION_MOVE, 0, -20);
             assertEquals("The sheet appears during the drag, before release", View.VISIBLE, sheet.getVisibility());
+            assertFalse("Dragging must discard partial shakes", motion.isRunning());
             firstOpeningPosition[0] = sheet.getTranslationY();
             assertEquals("Opening follows the full distance from the original finger down",
                     pages.getHeight() - 20 * density, firstOpeningPosition[0], 1f);
@@ -904,16 +1566,22 @@ public final class NativeCaptureInstrumentedTest {
             assertEquals("Reversing the finger retracts the sheet before release",
                     firstOpeningPosition[0], sheet.getTranslationY(), 1f);
             opening[0].send(MotionEvent.ACTION_UP, 0, -20);
+            if (readField(activity, "notesAnimator") != null)
+                assertFalse("Shake stays paused while the sheet settles",
+                        ((MotionCaptureControls) readField(activity, "motionControls")).isRunning());
         });
         assertRecentGestureStayedOnRecord();
+        onNotebook(activity -> {
+            MotionCaptureControls motion = (MotionCaptureControls) readField(activity, "motionControls");
+            if (motion.isAvailable()) assertTrue("Shake resumes on Record", motion.isRunning());
+        });
         openAllNotesFromRecent();
         final TouchPath[] closing = new TouchPath[1];
         final float[] firstClosingPosition = new float[1];
         onNotebook(activity -> {
             View sheet = activity.findViewById(R.id.notes_sheet);
-            ScrollView scroll = activity.findViewById(R.id.notes_scroll);
             float density = activity.getResources().getDisplayMetrics().density;
-            scroll.scrollTo(0, 0);
+            assertFalse(activity.findViewById(R.id.entry_list).canScrollVertically(-1));
             // Keep one path through the stationary pages while its child sheet moves.
             closing[0] = notesRowTouch(activity);
             closing[0].send(MotionEvent.ACTION_DOWN, 0, 0);
@@ -954,6 +1622,1760 @@ public final class NativeCaptureInstrumentedTest {
                 store.readProject(projectUri).getJSONArray("entries").length());
     }
 
+    @Test public void launchingRecorderReadsTheProjectIndexOnce() throws Exception {
+        AtomicInteger reads = TestDocumentsProvider.monitorReads(store.children(projectUri).get("index.json").uri, 0);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        assertEquals(1, reads.get());
+    }
+
+    @Test public void restoredSearchAndAudioAttachmentBelongToTheirOriginalProject() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(describedView(viewer.findViewById(EntryViewer.VIEWER_ROOT_ID),
+                "Attach audio").performClick()));
+        openAllNotesFromRecent();
+        setNotesQuery("oldest");
+        notebook.recreate();
+        assertNotesMatch(new String[]{"Trial 0"}, new String[]{"Trial 2"});
+        onNotebook(activity -> {
+            assertEquals("entry-2", readField(activity, "nextEntryId"));
+            assertEquals("oldest", ((EditText) activity.findViewById(R.id.notes_search)).getText().toString());
+        });
+
+        Uri tree = DocumentsContract.buildTreeDocumentUri(TestDocumentsProvider.AUTHORITY,
+                "root:" + fixtureRoot.getName());
+        Uri second = store.createWorkingProject(tree, "Other notebook");
+        store.saveText(second, "entry-2", "Unrelated observation", new JSONObject());
+        store.setCurrentProject(second);
+        notebook.recreate();
+        await("the second notebook loads after recreation", 10_000, () -> {
+            AtomicBoolean ready = new AtomicBoolean();
+            onNotebook(activity -> ready.set(containsText(activity.findViewById(R.id.project_title), "Other notebook")
+                    && !((Boolean) readField(activity, "projectLoading"))));
+            return ready.get();
+        });
+        onNotebook(activity -> {
+            assertNull(readField(activity, "nextEntryId"));
+            assertEquals("", ((EditText) activity.findViewById(R.id.notes_search)).getText().toString());
+            assertTrue(containsText(activity.findViewById(R.id.entry_list), "Unrelated observation"));
+        });
+    }
+
+    @Test public void replacingANotebookAtTheSameUriClearsItsFiltersAndAttachment() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(describedView(viewer.findViewById(EntryViewer.VIEWER_ROOT_ID),
+                "Attach audio").performClick()));
+        openAllNotesFromRecent();
+        setNotesQuery("oldest");
+        notebook.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
+        JSONObject replacement = store.readProject(projectUri);
+        JSONObject latest = replacement.getJSONArray("entries").getJSONObject(2);
+        latest.put("title", "Replacement note");
+        replacement.put("id", UUID.randomUUID().toString()).put("revision", 0)
+                .put("name", "Replacement notebook").put("entries", new JSONArray().put(latest));
+        File directory = new File(fixtureRoot, "Native capture integration");
+        for (String name : new String[]{"index.json", "index.pending.json"}) {
+            Files.write(new File(directory, name).toPath(), replacement.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        notebook.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
+        await("the external project refresh finishes", 10_000, () -> {
+            AtomicBoolean loaded = new AtomicBoolean();
+            onNotebook(activity -> loaded.set(!((Boolean) readField(activity, "projectLoading"))));
+            return loaded.get();
+        });
+        onNotebook(activity -> {
+            assertTrue(containsText(activity.findViewById(R.id.project_title), "Replacement notebook"));
+            assertNull(readField(activity, "nextEntryId"));
+            assertEquals("", ((EditText) activity.findViewById(R.id.notes_search)).getText().toString());
+            assertTrue(containsText(activity.findViewById(R.id.entry_list), "Replacement note"));
+            assertFalse(containsText(activity.findViewById(R.id.entry_list), "Trial 0"));
+        });
+    }
+
+    @Test public void restoringAnEarlierCopyOfTheSameNotebookReplacesCachedRowsAndAttachment() throws Exception {
+        seedNotes(2);
+        JSONObject earlier = store.readProject(projectUri);
+        store.saveText(projectUri, "extra", "Later recording target", new JSONObject());
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Later recording target");
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(describedView(viewer.findViewById(EntryViewer.VIEWER_ROOT_ID),
+                "Attach audio").performClick()));
+        onNotebook(activity -> assertEquals("extra", readField(activity, "nextEntryId")));
+        notebook.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
+        writeBothIndexes(earlier);
+        notebook.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
+        awaitNotebookReady();
+        onNotebook(activity -> {
+            assertEquals(earlier.optLong("revision"), ((JSONObject) readField(activity, "project")).optLong("revision"));
+            assertTrue(containsText(activity.findViewById(R.id.recent_note_title), "Trial 1"));
+            assertNull(readField(activity, "nextEntryId"));
+        });
+        openAllNotesFromRecent();
+        assertNotesMatch(new String[]{"Trial 0", "Trial 1"}, new String[]{"Later recording target"});
+        assertEquals(earlier.toString(), store.readCachedProject(projectUri).toString());
+    }
+
+    @Test public void aRemovedNoteCannotRemainAnAudioAttachmentTargetAfterResume() throws Exception {
+        seedNotes(2);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 1");
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(describedView(viewer.findViewById(EntryViewer.VIEWER_ROOT_ID),
+                "Attach audio").performClick()));
+        onNotebook(activity -> assertEquals("entry-1", readField(activity, "nextEntryId")));
+        notebook.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
+        JSONObject index = store.readProject(projectUri);
+        index.getJSONArray("entries").remove(1);
+        index.put("revision", index.getLong("revision") + 1);
+        writeBothIndexes(index);
+        notebook.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 0");
+        onNotebook(activity -> assertNull("The linked entry no longer exists", readField(activity, "nextEntryId")));
+    }
+
+    private void openUnsavedEdit() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        longPressRecent();
+        onNoteDialog(dialog -> {
+            ((EditText) dialog.findViewById(R.id.note_title_input)).setText("Revised trial");
+            ((EditText) dialog.findViewById(R.id.note_text_input)).setText("Unsaved observation");
+            ((EditText) dialog.findViewById(R.id.note_tags_input)).setText("bench, repeat");
+        });
+    }
+
+    private void assertUnsavedEdit(AlertDialog dialog) {
+        TextView title = dialog.findViewById(R.id.note_title_input);
+        assertNotNull("An edit stays an edit even when the entry disappears", title);
+        assertEquals("Revised trial", title.getText().toString());
+        assertEquals("Unsaved observation", ((EditText) dialog.findViewById(R.id.note_text_input)).getText().toString());
+        assertEquals("bench, repeat", ((EditText) dialog.findViewById(R.id.note_tags_input)).getText().toString());
+    }
+
+    @Test public void anOversizeAccessibilityReplacementCannotClearAnExistingDraft() throws Exception {
+        openUnsavedEdit();
+        onNoteDialog(dialog -> {
+            EditText body = dialog.findViewById(R.id.note_text_input);
+            body.setSelection(2, 6);
+            Bundle action = new Bundle();
+            action.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    new String(new char[EntryAnnotations.TEXT_LENGTH + 1]).replace('\0', 'a'));
+            body.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_TEXT, action);
+            assertUnsavedEdit(dialog);
+            assertEquals(2, body.getSelectionStart());
+            assertEquals(6, body.getSelectionEnd());
+            action.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "Revised");
+            assertTrue(body.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_TEXT, action));
+            assertEquals("Revised", body.getText().toString());
+        });
+    }
+
+    @Test public void oversizedPasteLeavesTheEditedNoteAndSavedStateIntact() throws Exception {
+        openUnsavedEdit();
+        String paste = new String(new char[550_000]).replace('\0', 'p');
+        onNotebook(activity -> {
+            AlertDialog dialog = (AlertDialog) readField(activity, "noteDialog");
+            EditText body = dialog.findViewById(R.id.note_text_input);
+            body.getText().replace(0, body.length(), paste);
+            Bundle state = new Bundle();
+            android.os.Parcel parcel = android.os.Parcel.obtain();
+            try {
+                activity.onSaveInstanceState(state);
+                parcel.writeBundle(state);
+                assertTrue("An oversized paste expanded the saved task to " + parcel.dataSize() + " bytes",
+                        parcel.dataSize() < 1024 * 1024);
+                assertUnsavedEdit(dialog);
+                assertEquals("Unsaved observation", state.getBundle("noteDraft").getString("text"));
+            } finally {
+                parcel.recycle();
+                if (body.length() > 100_000) body.setText("Unsaved observation");
+            }
+        });
+        instrumentation.waitForIdleSync();
+        onNoteDialog(dialog -> assertNotNull(((EditText) dialog.findViewById(R.id.note_text_input)).getError()));
+        notebook.recreate();
+        awaitNotebookReady();
+        onNoteDialog(this::assertUnsavedEdit);
+    }
+
+    @Test public void fullLengthNoteCanBeReopenedAndSavedWithoutTruncation() throws Exception {
+        openUnsavedEdit();
+        String line = "Trial 3\tCounting 17 samples from the north bank.\n";
+        StringBuilder builder = new StringBuilder(100_000);
+        while (builder.length() < 99_998) builder.append(line);
+        String text = builder.substring(0, 99_998) + "🧪";
+        onNoteDialog(dialog -> {
+            EditText body = dialog.findViewById(R.id.note_text_input);
+            body.getText().replace(0, body.length(), text);
+            body.getText().append('x');
+            assertEquals(100_000, body.length());
+            assertTrue(text.contentEquals(body.getText()));
+        });
+        notebook.recreate();
+        awaitNotebookReady();
+        awaitNoteDialog();
+        onNoteDialog(dialog -> {
+            EditText body = dialog.findViewById(R.id.note_text_input);
+            assertTrue(text.contentEquals(body.getText()));
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        awaitNoteSaved();
+        assertTrue(text.equals(readEntry("entry-2").getString("text")));
+    }
+
+    @Test public void restoredNoteKeepsTheActiveFieldSelectionAndOtherCarets() throws Exception {
+        openUnsavedEdit();
+        onNoteDialog(dialog -> {
+            ((EditText) dialog.findViewById(R.id.note_title_input)).setSelection(3);
+            EditText body = dialog.findViewById(R.id.note_text_input);
+            assertTrue(body.requestFocus());
+            body.setSelection(2, 7);
+            ((EditText) dialog.findViewById(R.id.note_tags_input)).setSelection(5);
+        });
+        notebook.recreate();
+        awaitNotebookReady();
+        onNoteDialog(dialog -> {
+            assertUnsavedEdit(dialog);
+            EditText body = dialog.findViewById(R.id.note_text_input);
+            assertTrue("The active editor keeps focus", body.hasFocus());
+            assertEquals(2, body.getSelectionStart());
+            assertEquals(7, body.getSelectionEnd());
+            assertEquals(3, ((EditText) dialog.findViewById(R.id.note_title_input)).getSelectionStart());
+            assertEquals(5, ((EditText) dialog.findViewById(R.id.note_tags_input)).getSelectionStart());
+        });
+    }
+
+    @Test public void olderNoteDraftRequiresConfirmationAndOnlyCreatesACopy() throws Exception {
+        openUnsavedEdit();
+        replaceOpenNotebook();
+        JSONObject replacement = store.readProject(projectUri);
+        try (var observer = new MainActivityStateObserver(context, state -> {
+            Bundle draft = state.getBundle("noteDraft");
+            for (String key : new String[]{"projectId", "projectName", "editing", "hasMedia"}) draft.remove(key);
+        }, null)) {
+            notebook.recreate();
+        }
+        awaitNotebookReady();
+        onNoteDialog(dialog -> {
+            assertUnsavedEdit(dialog);
+            dialog.findViewById(R.id.note_save).performClick();
+        });
+        PausedEdits.awaitCompletion();
+        assertEquals("A legacy draft cannot edit a replacement", replacement.toString(), store.readProject(projectUri).toString());
+        notebook.recreate();
+        awaitNotebookReady();
+        onNoteDialog(dialog -> {
+            assertUnsavedEdit(dialog);
+            android.widget.CheckBox choice = dialog.findViewById(R.id.confirm_draft_copy);
+            assertNotNull(choice);
+            assertFalse(choice.isChecked());
+            assertTrue(choice.getText().toString().contains("Native capture integration"));
+            View save = dialog.findViewById(R.id.note_save);
+            assertFalse(save.isEnabled());
+            assertTrue(choice.isShown() && choice.isClickable() && choice.isEnabled());
+            choice.performClick();
+            assertTrue(choice.isChecked());
+            assertTrue(save.isEnabled());
+            assertTrue(save.performClick());
+        });
+        await("an explicit new note is added", 10_000, () -> store.readProject(projectUri).getJSONArray("entries").length() == 4);
+        assertEquals("Trial 2", readEntry("entry-2").getString("title"));
+        JSONObject copy = store.readProject(projectUri).getJSONArray("entries").getJSONObject(3);
+        assertNotEquals("entry-2", copy.getString("id"));
+        assertEquals("Revised trial", copy.getString("title"));
+        assertEquals("Unsaved observation", copy.getString("text"));
+        assertTagSet(copy, "bench", "repeat");
+    }
+
+    @Test public void anOpenEditPreservesANewerVersionOfTheSameNoteAfterRecreation() throws Exception {
+        openUnsavedEdit();
+        JSONObject changed = store.readProject(projectUri);
+        JSONObject note = changed.getJSONArray("entries").getJSONObject(2);
+        note.put("text", "Newer field observation");
+        changed.put("revision", changed.getLong("revision") + 1);
+        writeBothIndexes(changed);
+        notebook.recreate();
+        awaitNoteDialog();
+        onNoteDialog(dialog -> assertTrue(dialog.findViewById(R.id.note_save).performClick()));
+        await("the conflict is checked against the current project", 10_000, () -> {
+            AtomicBoolean settled = new AtomicBoolean();
+            onNotebook(activity -> settled.set(!(Boolean) readField(activity, "projectOperation")));
+            return settled.get();
+        });
+        assertEquals("The saved text, title and tags must all survive a conflicting edit",
+                changed.toString(), store.readProject(projectUri).toString());
+        onNoteDialog(dialog -> {
+            assertUnsavedEdit(dialog);
+            assertNoteEditorEnabled(dialog, true);
+            assertNotNull(((EditText) dialog.findViewById(R.id.note_text_input)).getError());
+            ((EditText) dialog.findViewById(R.id.note_text_input)).setText("Newer field observation");
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        awaitNoteSaved();
+        JSONObject merged = readEntry("entry-2");
+        assertEquals("Newer field observation", merged.getString("text"));
+        assertEquals("Revised trial", merged.getString("title"));
+        assertTagSet(merged, "bench", "repeat");
+    }
+
+    @Test public void editingTheBodyKeepsANewerTitleAndTagsFromAnotherEditor() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        longPressRecent();
+        store.editEntry(projectUri, "entry-2", "Edited elsewhere", null, null,
+                new JSONArray().put("outside"), false, null);
+        onNoteDialog(dialog -> {
+            ((EditText) dialog.findViewById(R.id.note_text_input)).setText("Local observation");
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        awaitNoteSaved();
+        JSONObject merged = readEntry("entry-2");
+        assertEquals("Local observation", merged.getString("text"));
+        assertEquals("Edited elsewhere", merged.getString("title"));
+        assertTagSet(merged, "outside");
+    }
+
+    @Test public void aCorrectedEditCanFollowItsOwnInFlightSaveAfterRotation() throws Exception {
+        openUnsavedEdit();
+        try (var blocked = new PausedEdits()) {
+            onNoteDialog(dialog -> assertTrue(dialog.findViewById(R.id.note_save).performClick()));
+            notebook.recreate();
+            awaitNotebookReady();
+            awaitNoteDialog();
+            onNoteDialog(dialog -> {
+                assertUnsavedEdit(dialog);
+                ((EditText) dialog.findViewById(R.id.note_text_input)).setText("Final correction");
+                assertTrue(dialog.findViewById(R.id.note_save).performClick());
+            });
+        }
+        awaitNoteSaved();
+        JSONObject saved = readEntry("entry-2");
+        assertEquals("Final correction", saved.getString("text"));
+        assertEquals("Revised trial", saved.getString("title"));
+        assertTagSet(saved, "bench", "repeat");
+    }
+
+    @Test public void aRotatedCorrectionCanUndoSubmittedTextWhileKeepingOtherEdits() throws Exception {
+        seedNotes(3);
+        String original = readEntry("entry-2").getString("text");
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        longPressRecent();
+        store.editEntry(projectUri, "entry-2", "Edited elsewhere", null, null,
+                new JSONArray().put("outside"), false, null);
+        try (var blocked = new PausedEdits()) {
+            onNoteDialog(dialog -> {
+                ((EditText) dialog.findViewById(R.id.note_text_input)).setText("Discard this change");
+                assertTrue(dialog.findViewById(R.id.note_save).performClick());
+            });
+            notebook.recreate();
+            awaitNotebookReady();
+            awaitNoteDialog();
+            onNoteDialog(dialog -> {
+                ((EditText) dialog.findViewById(R.id.note_text_input)).setText(original);
+                assertTrue(dialog.findViewById(R.id.note_save).performClick());
+            });
+        }
+        awaitNoteSaved();
+        JSONObject saved = readEntry("entry-2");
+        assertEquals(original, saved.getString("text"));
+        assertEquals("Edited elsewhere", saved.getString("title"));
+        assertTagSet(saved, "outside");
+    }
+
+    @Test public void anOpenEditCannotOverwriteAnEarlierRevisionAfterRecreation() throws Exception {
+        assertEditKeptOnReplacement(true);
+    }
+
+    @Test public void anOpenEditCannotOverwriteAReusedEntryIdInTheSameNotebook() throws Exception {
+        assertEditKeptOnReplacement(false);
+    }
+
+    private void assertEditKeptOnReplacement(boolean restoreEarlier) throws Exception {
+        openUnsavedEdit();
+        JSONObject original = store.readProject(projectUri);
+        JSONObject changed = new JSONObject(original.toString());
+        JSONObject note = changed.getJSONArray("entries").getJSONObject(2);
+        note.put("text", "Do not overwrite this entry");
+        if (!restoreEarlier) note.put("createdAt", "2024-01-01T12:00:00Z");
+        changed.put("revision", original.getLong("revision") + (restoreEarlier ? -1 : 1));
+        writeBothIndexes(changed);
+        notebook.recreate();
+        awaitNoteDialog();
+        onNoteDialog(dialog -> {
+            assertUnsavedEdit(dialog);
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        await("the edit attempt finishes", 10_000, () -> {
+            AtomicBoolean settled = new AtomicBoolean();
+            onNotebook(activity -> settled.set(!(Boolean) readField(activity, "projectOperation")));
+            return settled.get();
+        });
+        assertEquals("No stale edit should commit", changed.toString(), store.readProject(projectUri).toString());
+        onNoteDialog(dialog -> {
+            assertUnsavedEdit(dialog);
+            assertNotNull(((EditText) dialog.findViewById(R.id.note_text_input)).getError());
+        });
+        writeBothIndexes(original);
+        onNoteDialog(dialog -> assertTrue(dialog.findViewById(R.id.note_save).performClick()));
+        awaitNoteSaved();
+        assertEquals("Unsaved observation", readEntry("entry-2").getString("text"));
+    }
+
+    @Test public void restoredEditKeepsItsTitleAndCannotRecreateAMissingEntry() throws Exception {
+        openUnsavedEdit();
+        JSONObject current = store.readProject(projectUri);
+        byte[] initial = current.toString().getBytes(StandardCharsets.UTF_8);
+        current.getJSONArray("entries").remove(2);
+        current.put("revision", current.getLong("revision") + 1);
+        byte[] changed = current.toString().getBytes(StandardCharsets.UTF_8);
+        File directory = new File(fixtureRoot, "Native capture integration");
+        File index = new File(directory, "index.json"), mirror = new File(directory, "index.pending.json");
+        Files.write(index.toPath(), changed);
+        Files.write(mirror.toPath(), changed);
+        notebook.recreate();
+        awaitNoteDialog();
+        onNoteDialog(dialog -> {
+            assertUnsavedEdit(dialog);
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        awaitNoteDialog();
+        onNoteDialog(dialog -> {
+            assertUnsavedEdit(dialog);
+            assertNotNull(((EditText) dialog.findViewById(R.id.note_text_input)).getError());
+        });
+        assertArrayEquals(changed, Files.readAllBytes(index.toPath()));
+        assertArrayEquals(changed, Files.readAllBytes(mirror.toPath()));
+        Files.write(index.toPath(), initial);
+        Files.write(mirror.toPath(), initial);
+        onNoteDialog(dialog -> assertTrue(dialog.findViewById(R.id.note_save).performClick()));
+        await("retry updates the original entry", 10_000,
+                () -> "Revised trial".equals(readEntry("entry-2").optString("title")));
+        assertTagSet(readEntry("entry-2"), "bench", "repeat");
+    }
+
+    private void recreateAfterPermission(String mode) throws Exception {
+        recreateWithPendingCapture(mode, null);
+    }
+
+    private interface DuringRefresh { void run() throws Exception; }
+
+    private void recreateWithPendingCapture(String mode, DuringRefresh action) throws Exception {
+        AtomicReference<String> recentTitle = new AtomicReference<>();
+        if (action != null) onNotebook(activity -> recentTitle.set(
+                ((TextView) activity.findViewById(R.id.recent_note_title)).getText().toString()));
+        CountDownLatch resumeIo = new CountDownLatch(1);
+        AtomicReference<java.util.concurrent.Future<Boolean>> barrier = new AtomicReference<>();
+        try {
+            try (var observer = new MainActivityStateObserver(context, saved -> {
+                if (mode == null) return;
+                if ("text".equals(mode)) {
+                    saved.putString("pendingTextProject", projectUri.toString());
+                    saved.putString("pendingTextEntry", "entry-2");
+                } else {
+                    saved.putString("pendingCameraProject", projectUri.toString());
+                    saved.putString("pendingCameraMode", mode);
+                    saved.putBoolean("resumeCameraPermission", true);
+                }
+            }, activity -> {
+                if (action != null) {
+                    ExecutorService io = (ExecutorService) readField(activity, "io");
+                    barrier.set(io.submit(() -> resumeIo.await(20, TimeUnit.SECONDS)));
+                }
+            })) {
+                notebook.recreate();
+            }
+            if (action != null) {
+                awaitRecentTitle(recentTitle.get());
+                onNotebook(activity -> assertTrue((Boolean) readField(activity, "projectLoading")));
+                action.run();
+            }
+        } finally { resumeIo.countDown(); }
+        if (action != null) assertTrue(barrier.get().get(5, TimeUnit.SECONDS));
+        awaitNotebookReady();
+    }
+
+    private void replaceOpenNotebook() throws Exception {
+        JSONObject replacement = store.readProject(projectUri);
+        replacement.put("id", UUID.randomUUID().toString());
+        writeBothIndexes(replacement);
+    }
+
+    private void writeBothIndexes(JSONObject index) throws Exception {
+        byte[] changed = index.toString().getBytes(StandardCharsets.UTF_8);
+        File directory = new File(fixtureRoot, "Native capture integration");
+        Files.write(new File(directory, "index.json").toPath(), changed);
+        Files.write(new File(directory, "index.pending.json").toPath(), changed);
+    }
+
+    @Test public void replacingTheProjectDuringAMicPressCancelsOnlyTheUnstartedHold() throws Exception {
+        seedNotes(1);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 0");
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(describedView(viewer.findViewById(EntryViewer.VIEWER_ROOT_ID),
+                "Attach audio").performClick()));
+        awaitNotebookReady();
+        JSONObject replacement = store.readProject(projectUri).put("id", UUID.randomUUID().toString())
+                .put("name", "Replacement during hold").put("entries", new JSONArray());
+        writeBothIndexes(replacement);
+        java.lang.reflect.Method update = MainActivity.class.getDeclaredMethod("updateProjectIndex", JSONObject.class);
+        java.lang.reflect.Method render = MainActivity.class.getDeclaredMethod("renderEntries");
+        update.setAccessible(true);
+        render.setAccessible(true);
+        onNotebook(activity -> {
+            assertEquals("entry-0", readField(activity, "nextEntryId"));
+            View mic = activity.findViewById(R.id.record_button);
+            TouchPath touch = new TouchPath(mic, mic.getWidth() / 2f, mic.getHeight() / 2f);
+            touch.send(MotionEvent.ACTION_DOWN, 0, 0);
+            try {
+                assertTrue((Boolean) readField(activity, "touching"));
+                update.invoke(activity, store.readProject(projectUri));
+                render.invoke(activity);
+                assertFalse("A pending hold may not follow the replacement project", (Boolean) readField(activity, "touching"));
+                assertNull(readField(activity, "nextEntryId"));
+                assertTrue(containsText(activity.findViewById(R.id.project_title), "Replacement during hold"));
+                ((Runnable) readField(activity, "beginHeldRecording")).run();
+                assertFalse(RecordingService.isBusy());
+            } catch (ReflectiveOperationException | IOException failure) {
+                throw new AssertionError(failure);
+            } finally {
+                touch.send(MotionEvent.ACTION_CANCEL, 0, 0);
+            }
+        });
+        assertEquals(0, store.readProject(projectUri).getJSONArray("entries").length());
+    }
+
+    @Test public void staleDisplayedNotebookCannotStartAudioInAReplacementFolder() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        String shown = store.knownProjectId(projectUri);
+        replaceOpenNotebook();
+        String replacement = store.readProject(projectUri).getString("id");
+        assertNotEquals(shown, replacement);
+        AtomicBoolean started = new AtomicBoolean();
+        onNotebook(activity -> {
+            assertEquals(shown, ((JSONObject) readField(activity, "project")).optString("id"));
+            assertTrue(activity.findViewById(R.id.record_button).performClick());
+            started.set(RecordingService.isBusy());
+        });
+        if (started.get()) {
+            await("the test recording starts", 15_000,
+                    () -> recordingState(RecordingService.State.RECORDING) && RecordingService.snapshot().elapsedMs() >= 1200);
+            onNotebook(activity -> RecordingService.stop(activity));
+            await("the unexpected recording finishes", 15_000, () -> !RecordingService.isBusy());
+        }
+        assertFalse("A replaced notebook must be displayed before accepting a new capture", started.get());
+        awaitNotebookReady();
+        onNotebook(activity -> assertEquals(replacement, ((JSONObject) readField(activity, "project")).optString("id")));
+        assertEquals(0, store.readProject(projectUri).getJSONArray("entries").length());
+    }
+
+    @Test public void recorderKeepsTheProjectAtDispatchWhenTheFolderChangesDuringStartup() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        JSONObject original = store.readProject(projectUri);
+        AtomicReference<Intent> request = new AtomicReference<>();
+        Context held = new android.content.ContextWrapper(context) {
+            @Override public Context getApplicationContext() { return this; }
+            @Override public android.content.ComponentName startForegroundService(Intent intent) {
+                request.set(intent);
+                return intent.getComponent();
+            }
+        };
+        onNotebook(activity -> RecordingService.start(held, projectUri, "delayed-audio"));
+        assertNotNull(request.get());
+        try {
+            replaceOpenNotebook();
+            assertNotEquals(original.getString("id"), store.readProject(projectUri).getString("id"));
+            onNotebook(activity -> assertNotNull(activity.startForegroundService(request.get())));
+            await("the delayed recorder starts", 15_000,
+                    () -> recordingState(RecordingService.State.RECORDING) && RecordingService.snapshot().elapsedMs() >= 1200);
+            JSONObject journal = new JSONObject(new String(Files.readAllBytes(ownedAudioJournal().toPath()), StandardCharsets.UTF_8));
+            assertEquals(original.getString("id"), journal.getString("projectId"));
+        } finally {
+            writeBothIndexes(original);
+            store.readProject(projectUri);
+            onNotebook(activity -> RecordingService.stop(activity));
+        }
+        await("the audio publishes to its original project", 20_000, () ->
+                recordingState(RecordingService.State.IDLE) && findMedia(store.readProject(projectUri), "audio") != null);
+        assertEquals(1, readEntry("delayed-audio").getJSONArray("media").length());
+    }
+
+    @Test public void cameraReservesItsRequestedProjectBeforeStoragePreparation() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        JSONObject original = store.readProject(projectUri);
+        CountDownLatch gate = new CountDownLatch(1);
+        AtomicReference<InlineCamera> camera = new AtomicReference<>();
+        onNotebook(activity -> camera.set((InlineCamera) readField(activity, "inlineCamera")));
+        ExecutorService cameraIo = (ExecutorService) readField(camera.get(), "io");
+        var barrier = cameraIo.submit(() -> gate.await(10, TimeUnit.SECONDS));
+        try {
+            try {
+                onNotebook(activity -> {
+                    camera.get().takePhoto(projectUri, "delayed-camera");
+                    assertTrue(camera.get().isBusy());
+                });
+                replaceOpenNotebook();
+                assertNotEquals(original.getString("id"), store.readProject(projectUri).getString("id"));
+            } finally { gate.countDown(); }
+            assertTrue(barrier.get(5, TimeUnit.SECONDS));
+            await("camera finishes and the publisher checks its destination", 20_000, () ->
+                    inlineCameraIdle() && !ProjectPublisher.snapshot().running);
+            assertTrue("The replacement must not receive a photo from the original project",
+                    findMedia(store.readProject(projectUri), "photo") == null);
+        } finally {
+            writeBothIndexes(original);
+            store.readProject(projectUri);
+            ProjectPublisher.retry(context);
+        }
+        await("the pending photo publishes to the restored project", 20_000, () ->
+                findMedia(store.readProject(projectUri), "photo") != null && !ProjectPublisher.snapshot().running);
+        assertEquals(1, readEntry("delayed-camera").getJSONArray("media").length());
+    }
+
+    @Test public void resumesDeferredTextOnlyInTheOriginalNotebook() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        recreateAfterPermission("text");
+        awaitNoteDialog();
+        onNoteDialog(dialog -> {
+            assertEquals("Trial 2", ((EditText) dialog.findViewById(R.id.note_title_input)).getText().toString());
+            dialog.cancel();
+        });
+        replaceOpenNotebook();
+        recreateAfterPermission("text");
+        onNotebook(activity -> assertNull("A different notebook now owns the same entry ID",
+                readField(activity, "noteDialog")));
+    }
+
+    @Test public void deferredCameraCannotStartInAReplacementNotebook() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        replaceOpenNotebook();
+        recreateAfterPermission("photo");
+        onNotebook(activity -> assertFalse("Camera started after its original destination changed",
+                ((InlineCamera) readField(activity, "inlineCamera")).isBusy()));
+        assertEquals(0, store.readProject(projectUri).getJSONArray("entries").length());
+        recreateAfterPermission("photo");
+        await("a permission result for the selected project takes a photo", 20_000,
+                () -> findMedia(store.readProject(projectUri), "photo") != null && inlineCameraIdle());
+        assertEquals(1, store.readProject(projectUri).getJSONArray("entries").length());
+    }
+
+    @Test public void delayedCameraCannotStartBehindANewNoteEditor() throws Exception {
+        delayedCameraCannotStartBehindEditor(false);
+    }
+
+    @Test public void writingFromTheMicCancelsAnEarlierCameraRequest() throws Exception {
+        delayedCameraCannotStartBehindEditor(true);
+    }
+
+    private void delayedCameraCannotStartBehindEditor(boolean fromMic) throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        recreateWithPendingCapture("video", () -> {
+            onNotebook(activity -> assertTrue(fromMic
+                    ? activity.findViewById(R.id.record_button).performAccessibilityAction(R.id.mic_text_action, null)
+                    : activity.findViewById(R.id.recent_note_card).performLongClick()));
+            awaitNoteDialog();
+            onNoteDialog(dialog -> ((EditText) dialog.findViewById(R.id.note_text_input)).setText("A new decision"));
+        });
+        assertTrue("A deferred video cannot start behind the editor", inlineCameraIdle());
+        onNoteDialog(dialog -> {
+            assertEquals("A new decision", ((EditText) dialog.findViewById(R.id.note_text_input)).getText().toString());
+            dialog.cancel();
+        });
+        assertTrue(inlineCameraIdle());
+        assertNull(findMedia(store.readProject(projectUri), "video"));
+    }
+
+    @Test public void backgroundingCancelsACameraRequestWaitingForTheNotebook() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        recreateWithPendingCapture("video", () -> {
+            AtomicReference<Bundle> saved = new AtomicReference<>();
+            try (var observer = new MainActivityStateObserver(context, saved::set, null)) {
+                notebook.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
+                await("the system saves the background activity", 5_000, () -> saved.get() != null);
+            } finally { notebook.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED); }
+            assertNull("The saved task must not replay a canceled camera request", saved.get().getString("pendingCameraMode"));
+        });
+        assertTrue("Returning to the app must not start a delayed video", inlineCameraIdle());
+        assertNull(findMedia(store.readProject(projectUri), "video"));
+    }
+
+    @Test public void delayedStandaloneCameraCannotAttachToANewerRecording() throws Exception {
+        cameraSupersededByRecording(false);
+    }
+
+    @Test public void delayedCameraCannotStartAfterANewerRecordingEnds() throws Exception {
+        cameraSupersededByRecording(true);
+    }
+
+    private void cameraSupersededByRecording(boolean finishBeforeRefresh) throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        recreateWithPendingCapture("photo", () -> {
+            onNotebook(activity -> assertTrue(activity.findViewById(R.id.record_button).performClick()));
+            await("an unrelated recording starts before camera permission replay", 15_000,
+                    () -> RecordingService.snapshot().state == RecordingService.State.RECORDING
+                            && RecordingService.snapshot().elapsedMs() >= 1200);
+            if (finishBeforeRefresh) {
+                onNotebook(RecordingService::stop);
+                await("new recording stops before refresh returns", 10_000, () -> recordingState(RecordingService.State.IDLE));
+            }
+        });
+        assertTrue("The delayed camera must not capture into a different entry", inlineCameraIdle());
+        if (!finishBeforeRefresh) onNotebook(RecordingService::stop);
+        await("the new recording saves without an unintended photo", 20_000, () ->
+                recordingState(RecordingService.State.IDLE) && findMedia(store.readProject(projectUri), "audio") != null);
+        assertNull(findMedia(store.readProject(projectUri), "photo"));
+    }
+
+    @Test public void cachedEntryCannotReplaceADraftDuringASecondRecreation() throws Exception {
+        openUnsavedEdit();
+        recreateWithPendingCapture(null, () -> {
+            onNotebook(activity -> {
+                if (readField(activity, "noteDialog") == null)
+                    assertTrue(activity.findViewById(R.id.recent_note_card).performLongClick());
+            });
+            notebook.recreate();
+        });
+        awaitNoteDialog();
+        onNoteDialog(this::assertUnsavedEdit);
+    }
+
+    @Test public void cachedEntryCannotReplaceAnOlderDraftAwaitingVerification() throws Exception {
+        openUnsavedEdit();
+        try (var legacy = new MainActivityStateObserver(context, saved -> {
+            Bundle draft = saved.getBundle("noteDraft");
+            if (draft != null) draft.remove("projectId");
+        }, null)) {
+            recreateWithPendingCapture(null, () -> {
+                onNotebook(activity -> assertTrue(activity.findViewById(R.id.recent_note_card).performLongClick()));
+                notebook.recreate();
+            });
+        }
+        onNoteDialog(this::assertUnsavedEdit);
+    }
+
+    @Test public void aCompletedNoteSaveRefreshesTheRecreatedNotebookAfterCancel() throws Exception {
+        openUnsavedEdit();
+        try (var blocked = new PausedEdits()) {
+            onNoteDialog(dialog -> assertTrue(dialog.findViewById(R.id.note_save).performClick()));
+            notebook.recreate();
+            awaitNotebookReady();
+            awaitNoteDialog();
+            onNoteDialog(AlertDialog::cancel);
+            awaitRecentTitle("Trial 2");
+        }
+        assertEquals("Revised trial", readEntry("entry-2").getString("title"));
+        awaitRecentTitle("Revised trial");
+        longPressRecent();
+        onNoteDialog(this::assertUnsavedEdit);
+    }
+
+    @Test public void aDelayedNoteSaveCannotOverwriteANewerEditAfterRotation() throws Exception {
+        openUnsavedEdit();
+        long initial = store.readProject(projectUri).getLong("revision");
+        try (var blocked = new PausedEdits()) {
+            onNoteDialog(dialog -> assertTrue(dialog.findViewById(R.id.note_save).performClick()));
+            notebook.recreate();
+            awaitNotebookReady();
+            awaitNoteDialog();
+            onNoteDialog(this::assertUnsavedEdit);
+            submitNote("Final title", "Corrected after rotation");
+            assertEquals(initial, store.readProject(projectUri).getLong("revision"));
+        }
+        awaitNoteSaved();
+        assertEquals(initial + 2, store.readProject(projectUri).getLong("revision"));
+        assertEquals("Corrected after rotation", readEntry("entry-2").getString("text"));
+        assertEquals("Final title", readEntry("entry-2").getString("title"));
+        assertTagSet(readEntry("entry-2"), "bench", "repeat");
+    }
+
+    @Test public void failedNoteSaveDuringRefreshDoesNotLeaveProjectLoading() throws Exception {
+        openUnsavedEdit();
+        assertEquals("Trial 2", readEntry("entry-2").getString("title"));
+        File directory = new File(fixtureRoot, "Native capture integration");
+        File index = new File(directory, "index.json"), mirror = new File(directory, "index.pending.json");
+        byte[] initial = Files.readAllBytes(index.toPath());
+        notebook.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
+        CountDownLatch resumeIo = new CountDownLatch(1);
+        AtomicReference<ExecutorService> io = new AtomicReference<>();
+        onNotebook(activity -> io.set((ExecutorService) readField(activity, "io")));
+        var barrier = io.get().submit(() -> resumeIo.await(10, TimeUnit.SECONDS));
+        try {
+            notebook.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
+            onNotebook(activity -> assertTrue((Boolean) readField(activity, "projectLoading")));
+            TestDocumentsProvider.failNextWorkingIndexWriteAfterTruncate(projectUri);
+            onNoteDialog(dialog -> {
+                assertTrue(dialog.findViewById(R.id.note_save).performClick());
+                assertFalse(dialog.findViewById(R.id.note_save).isEnabled());
+            });
+        } finally { resumeIo.countDown(); }
+        assertTrue(barrier.get(5, TimeUnit.SECONDS));
+        awaitNoteDialog();
+        awaitNotebookReady();
+        assertArrayEquals(initial, Files.readAllBytes(index.toPath()));
+        assertEquals("incomplete provider write", new String(Files.readAllBytes(mirror.toPath()), StandardCharsets.UTF_8));
+        assertEquals("Trial 2", readEntry("entry-2").getString("title"));
+        onNoteDialog(dialog -> {
+            assertUnsavedEdit(dialog);
+            CharSequence error = ((EditText) dialog.findViewById(R.id.note_text_input)).getError();
+            assertNotNull(error);
+            assertTrue(error.toString(), error.toString().contains("may still save automatically"));
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        await("the retained edit retries successfully", 10_000,
+                () -> "Revised trial".equals(readEntry("entry-2").optString("title")));
+        awaitNotebookReady();
+        assertTagSet(readEntry("entry-2"), "bench", "repeat");
+    }
+
+    @Test public void restoredDraftKeepsItsOriginalDestinationWhenAnotherProjectIsSelected() throws Exception {
+        verifyDraftAfterProjectSwitch(true, false);
+    }
+
+    @Test public void resumedDraftNamesTheOriginalProjectBeforeSaving() throws Exception {
+        verifyDraftAfterProjectSwitch(false, false);
+    }
+
+    @Test public void resumedDraftDisambiguatesProjectsWithTheSameNameAndEntryId() throws Exception {
+        verifyDraftAfterProjectSwitch(false, true);
+    }
+
+    private void verifyDraftAfterProjectSwitch(boolean recreate, boolean sameName) throws Exception {
+        openUnsavedEdit();
+        if (!recreate) notebook.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
+        if (sameName) assertTrue(new File(fixtureRoot, "other").mkdir());
+        Uri tree = DocumentsContract.buildTreeDocumentUri(TestDocumentsProvider.AUTHORITY,
+                "root:" + fixtureRoot.getName() + (sameName ? "/other" : ""));
+        String name = sameName ? "Native capture integration" : "Other notebook";
+        Uri other = store.createWorkingProject(tree, name);
+        store.saveText(other, "entry-2", "Unrelated observation", new JSONObject());
+        store.setCurrentProject(other);
+        if (recreate) notebook.recreate();
+        else notebook.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
+        await("the new destination is selected behind the draft", 10_000, () -> {
+            AtomicBoolean ready = new AtomicBoolean();
+            onNotebook(activity -> ready.set(other.equals(readField(activity, "projectUri"))
+                    && containsText(activity.findViewById(R.id.project_title), name)
+                    && !((Boolean) readField(activity, "projectLoading"))));
+            return ready.get();
+        });
+        awaitNoteDialog();
+        onNoteDialog(dialog -> {
+            assertUnsavedEdit(dialog);
+            assertTrue(containsText(dialog.getWindow().getDecorView(), "Native capture integration"));
+            String folder = DocumentsContract.getDocumentId(projectUri).replace(':', '/');
+            assertTrue("Identically named notebooks need a visible location", containsText(dialog.getWindow().getDecorView(), folder));
+            assertEquals("Save to original", dialog.getButton(AlertDialog.BUTTON_POSITIVE).getText().toString());
+            assertTrue(dialog.findViewById(R.id.note_save).performClick());
+        });
+        await("only the explicitly named original project receives the draft", 10_000,
+                () -> "Unsaved observation".equals(readEntry("entry-2").optString("text")));
+        assertEquals("Revised trial", readEntry("entry-2").getString("title"));
+        assertEquals(other, store.currentProject());
+        assertEquals("Unrelated observation", store.readProject(other).getJSONArray("entries").getJSONObject(0).getString("text"));
+    }
+
+    @Test public void recreatedDraftCannotOverwriteAnEntryInAReplacementNotebook() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        longPressRecent();
+        String draft = "Original laboratory observation";
+        onNoteDialog(dialog -> ((EditText) dialog.findViewById(R.id.note_text_input)).setText(draft));
+        JSONObject replacement = store.readProject(projectUri);
+        byte[] original = replacement.toString().getBytes(StandardCharsets.UTF_8);
+        replacement.put("id", UUID.randomUUID().toString()).put("name", "A new notebook");
+        byte[] changed = replacement.toString().getBytes(StandardCharsets.UTF_8);
+        File directory = new File(fixtureRoot, "Native capture integration");
+        File index = new File(directory, "index.json");
+        File mirror = new File(directory, "index.pending.json");
+        Files.write(index.toPath(), changed);
+        Files.write(mirror.toPath(), changed);
+        notebook.recreate();
+        awaitNoteDialog();
+        onNoteDialog(dialog -> assertTrue(dialog.findViewById(R.id.note_save).performClick()));
+        await("the note save finishes", 10_000, () -> {
+            AtomicBoolean settled = new AtomicBoolean();
+            onNotebook(activity -> settled.set(!((Boolean) readField(activity, "projectOperation"))));
+            return settled.get();
+        });
+        assertArrayEquals(changed, Files.readAllBytes(index.toPath()));
+        assertArrayEquals(changed, Files.readAllBytes(mirror.toPath()));
+        onNoteDialog(dialog -> {
+            EditText text = dialog.findViewById(R.id.note_text_input);
+            assertEquals(draft, text.getText().toString());
+            assertNotNull(text.getError());
+        });
+        Files.write(index.toPath(), original);
+        Files.write(mirror.toPath(), original);
+        onNoteDialog(dialog -> assertTrue(dialog.findViewById(R.id.note_save).performClick()));
+        await("only the restored entry receives the draft", 10_000,
+                () -> draft.equals(readEntry("entry-2").getString("text")));
+        assertEquals(3, store.readProject(projectUri).getJSONArray("entries").length());
+        assertEquals("only oldest", readEntry("entry-0").getString("text"));
+        assertEquals("Apparatus observation", readEntry("entry-1").getString("text"));
+    }
+
+    @Test public void switchingProjectsRebindsRecentNoteBeforePendingRefresh() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        openAllNotesFromRecent();
+        setNotesQuery("oldest");
+        Uri tree = DocumentsContract.buildTreeDocumentUri(TestDocumentsProvider.AUTHORITY,
+                "root:" + fixtureRoot.getName());
+        Uri second = store.createWorkingProject(tree, "Second notebook");
+        store.saveText(second, "second-note", "Second project text", new JSONObject());
+        JSONObject loaded = store.readProject(second);
+        onNotebook(activity -> {
+            try {
+                java.lang.reflect.Method select = MainActivity.class.getDeclaredMethod("selectProject",
+                        Uri.class, JSONObject.class, String.class);
+                select.setAccessible(true);
+                select.invoke(activity, second, loaded, null);
+            } catch (ReflectiveOperationException failure) {
+                throw new AssertionError(failure);
+            }
+            assertTrue(containsText(activity.findViewById(R.id.project_title), "Second notebook"));
+            assertTrue(containsText(activity.findViewById(R.id.recent_note_title), "Second project text"));
+            assertEquals("", ((EditText) activity.findViewById(R.id.notes_search)).getText().toString());
+            assertFalse(containsText(activity.findViewById(R.id.entry_list), "Trial 0"));
+        });
+        openRecentEntry();
+        onEntryViewer(viewer -> assertEquals("second-note", ((JSONObject) readField(viewer, "entry")).optString("id")));
+    }
+
+    @Test public void oldestFirstSurvivesRecreationWithoutChangingRecentNote() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        openAllNotesFromRecent();
+        onNotebook(activity -> {
+            View sort = clickableEntry(activity.findViewById(R.id.notes_sheet), "Newest first");
+            assertNotNull(sort);
+            assertTrue(sort.performClick());
+        });
+        instrumentation.waitForIdleSync();
+        onNotebook(activity -> assertTrue(containsText(((ViewGroup) activity.findViewById(R.id.entry_list)).getChildAt(0), "Trial 0")));
+        notebook.recreate();
+        awaitAllNotesVisible();
+        onNotebook(activity -> {
+            assertTrue(containsText(activity.findViewById(R.id.notes_sheet), "Oldest first"));
+            assertTrue(containsText(((ViewGroup) activity.findViewById(R.id.entry_list)).getChildAt(0), "Trial 0"));
+            assertTrue(activity.findViewById(R.id.close_notes).performClick());
+        });
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+    }
+
+    @Test public void localRefreshSkipsUnchangedNotesAndReceivesANewerPublication() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        AtomicReference<Object> displayed = new AtomicReference<>();
+        onNotebook(activity -> displayed.set(readField(activity, "project")));
+        refreshLocalIndex();
+        onNotebook(activity -> assertSame(displayed.get(), readField(activity, "project")));
+        new ProjectStore(context).updateEntry(projectUri, "entry-2", "Published elsewhere", null);
+        refreshLocalIndex();
+        awaitRecentTitle("Published elsewhere");
+        onNotebook(activity -> assertNotSame(displayed.get(), readField(activity, "project")));
+    }
+
+    @Test public void localRefreshVerifiesTheProviderAfterAFailedCacheWrite() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        File unavailableCache = new File(fixtureRoot, "unavailable-cache");
+        assertTrue(unavailableCache.createNewFile());
+        ProjectStore writer = new ProjectStore(new ContextWrapper(context) {
+            @Override public Context getApplicationContext() { return this; }
+            @Override public File getCacheDir() { return unavailableCache; }
+        });
+        writer.updateEntry(projectUri, "entry-2", "Verified after cache failure", null);
+        assertTrue(store.cacheNeedsRefresh(projectUri));
+        refreshLocalIndex();
+        awaitRecentTitle("Verified after cache failure");
+        assertFalse(store.cacheNeedsRefresh(projectUri));
+        assertEquals("Verified after cache failure", store.readCachedProject(projectUri)
+                .getJSONArray("entries").getJSONObject(2).getString("title"));
+    }
+
+    @Test public void coldOpenCannotAttachQueuedAudioToAReplacementNotebookInTheSameFolder() throws Exception {
+        String originalId = store.knownProjectId(projectUri);
+        String replacementId = UUID.randomUUID().toString();
+        byte[] replacement = store.readProject(projectUri).put("id", replacementId)
+                .toString().getBytes(StandardCharsets.UTF_8);
+        File directory = new File(fixtureRoot, "Native capture integration");
+        Files.write(new File(directory, "index.json").toPath(), replacement);
+        Files.write(new File(directory, "index.pending.json").toPath(), replacement);
+        String key = ProjectArchive.hex(ProjectArchive.sha256().digest(projectUri.toString().getBytes(StandardCharsets.UTF_8)));
+        Files.delete(new File(context.getCacheDir(), "project-index/" + key + ".json").toPath());
+        CountDownLatch resumeIo = new CountDownLatch(1);
+        AtomicReference<java.util.concurrent.Future<Boolean>> barrier = new AtomicReference<>();
+        File clip;
+        try (var observer = new MainActivityStateObserver(context, saved -> {}, activity -> {
+            ExecutorService io = (ExecutorService) readField(activity, "io");
+            barrier.set(io.submit(() -> resumeIo.await(20, TimeUnit.SECONDS)));
+        })) {
+            notebook = ActivityScenario.launch(MainActivity.class);
+            await("the initial publication check settles", 10_000, () -> !ProjectPublisher.snapshot().running);
+            clip = interruptedPhoneClip("older-notebook", false);
+            File journal = new File(clip.getPath() + ".json");
+            JSONObject queued = new JSONObject(new String(Files.readAllBytes(journal.toPath()), StandardCharsets.UTF_8));
+            assertEquals(originalId, queued.getString("projectId"));
+            queued.put("finalized", true).put("status", "complete").put("endedAtMs", INTERRUPTED_START + 6218);
+            Files.write(journal.toPath(), queued.toString().getBytes(StandardCharsets.UTF_8));
+            assertEquals(1, store.pendingEntries(projectUri).length());
+            refreshLocalIndex();
+            onNotebook(activity -> {
+                assertNull(readField(activity, "project"));
+                assertTrue((Boolean) readField(activity, "projectLoading"));
+            });
+        } finally { resumeIo.countDown(); }
+        assertTrue(barrier.get().get(5, TimeUnit.SECONDS));
+        awaitNotebookReady();
+        onNotebook(activity -> {
+            assertEquals(replacementId, ((JSONObject) readField(activity, "project")).optString("id"));
+            assertTrue("No queued media from the earlier notebook belongs here",
+                    ((List<?>) readField(activity, "allNotes")).isEmpty());
+        });
+        assertTrue(clip.isFile());
+        assertEquals(0, store.pendingEntries(projectUri).length());
+    }
+
+    @Test public void resumedRowsAndRecentPreviewReflectANewTimeZoneWithoutChangingTheFile() throws Exception {
+        java.util.TimeZone original = java.util.TimeZone.getDefault();
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"));
+            seedNotes(3);
+            notebook = ActivityScenario.launch(MainActivity.class);
+            awaitNotebookReady();
+            awaitRecentTitle("Trial 2");
+            openAllNotesFromRecent();
+            onNotebook(activity -> assertTrue(containsText(activity.findViewById(R.id.entry_list), "22:13:22")));
+            notebook.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("GMT+04:00"));
+            notebook.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
+            refreshVerifiedIndex();
+            instrumentation.waitForIdleSync();
+            onNotebook(activity -> {
+                assertTrue("The visible row uses the new time zone",
+                        containsText(activity.findViewById(R.id.entry_list), "02:13:22"));
+                assertTrue(containsText(activity.findViewById(R.id.recent_note_preview), "02:13:22"));
+                assertFalse(containsText(activity.findViewById(R.id.entry_list), "22:13:22"));
+            });
+        } finally { java.util.TimeZone.setDefault(original); }
+    }
+
+    @Test public void verifiedRefreshKeepsVisibleRowsButReadsSameRevisionProviderEdits() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 2");
+        openAllNotesFromRecent();
+        setNotesQuery("apparatus");
+        assertNotesMatch(new String[]{"Trial 2", "Trial 1"}, new String[]{"Trial 0"});
+        AtomicReference<View> first = new AtomicReference<>();
+        onNotebook(activity -> first.set(((ViewGroup) activity.findViewById(R.id.entry_list)).getChildAt(0)));
+        refreshVerifiedIndex();
+        onNotebook(activity -> assertSame("An unchanged refresh must preserve the visible row",
+                first.get(), ((ViewGroup) activity.findViewById(R.id.entry_list)).getChildAt(0)));
+        File directory = new File(fixtureRoot, "Native capture integration");
+        File index = new File(directory, "index.json");
+        JSONObject edited = new JSONObject(new String(Files.readAllBytes(index.toPath()), StandardCharsets.UTF_8));
+        edited.getJSONArray("entries").getJSONObject(2).put("title", "Trial 3");
+        byte[] updated = edited.toString().getBytes(StandardCharsets.UTF_8);
+        assertEquals(index.length(), updated.length);
+        Files.write(index.toPath(), updated);
+        Files.write(new File(directory, "index.pending.json").toPath(), updated);
+        refreshVerifiedIndex();
+        assertNotesMatch(new String[]{"Trial 3", "Trial 1"}, new String[]{"Trial 2", "Trial 0"});
+    }
+
+    private long refreshVerifiedIndex() throws Exception {
+        AtomicReference<ExecutorService> io = new AtomicReference<>();
+        long start = SystemClock.elapsedRealtimeNanos();
+        onNotebook(activity -> {
+            io.set((ExecutorService) readField(activity, "io"));
+            BroadcastReceiver receiver = (BroadcastReceiver) readField(activity, "recordingReceiver");
+            receiver.onReceive(activity, new Intent(ProjectPublisher.ACTION_MEDIA_SAVED));
+            assertTrue((Boolean) readField(activity, "projectLoading"));
+        });
+        io.get().submit(() -> {}).get(15, TimeUnit.SECONDS);
+        onNotebook(activity -> assertFalse((Boolean) readField(activity, "projectLoading")));
+        return SystemClock.elapsedRealtimeNanos() - start;
+    }
+
+    private long refreshLocalIndex() throws Exception {
+        AtomicReference<java.util.concurrent.Future<Long>> complete = new AtomicReference<>();
+        onNotebook(activity -> {
+            BroadcastReceiver receiver = (BroadcastReceiver) readField(activity, "recordingReceiver");
+            ExecutorService local = (ExecutorService) readField(activity, "localIo");
+            Intent update = new Intent(AudioTranscriptionJob.ACTION_TRANSCRIPT_UPDATED)
+                    .putExtra("projectUri", projectUri.toString());
+            long start = SystemClock.elapsedRealtimeNanos();
+            receiver.onReceive(activity, update);
+            complete.set(local.submit(() -> SystemClock.elapsedRealtimeNanos() - start));
+        });
+        return complete.get().get(15, TimeUnit.SECONDS);
+    }
+
+    @Test public void longNoteBodiesStaySearchableThroughEditsAndFiltering() throws Exception {
+        boolean benchmark = "true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteBenchmark"));
+        int count = benchmark ? 160 : 12;
+        StringBuilder text = new StringBuilder();
+        while (text.length() < (benchmark ? 24_000 : 2_000))
+            text.append("Bank profile measurement ΔT = 3 °C. Duplicate observations on file.\n");
+        WorkingProjectFiles files = new WorkingProjectFiles(store);
+        var previous = files.readCopy(projectUri);
+        JSONObject index = ProjectJson.copyObject(previous.index);
+        for (int i = 0; i < count; i++) {
+            String time = Instant.ofEpochSecond(1_700_000_000L + i).toString();
+            index.getJSONArray("entries").put(new JSONObject().put("createdAt", time).put("id", "log-" + i)
+                    .put("text", "Station [" + i + "]\n" + text + "End of transect " + (i == 0 ? "upstream" : "downstream"))
+                    .put("textCreatedAt", time).put("textUpdatedAt", time).put("textMetadata", new JSONObject())
+                    .put("tags", new JSONArray().put("Bank")).put("media", new JSONArray()));
+        }
+        index.put("revision", index.getLong("revision") + 1);
+        files.writeIndex(projectUri, previous, files.prepare(index));
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        String newest = "Station [" + (count - 1) + "]";
+        awaitRecentTitle(newest);
+        if (benchmark) {
+            JSONArray refreshed = new JSONArray();
+            for (int i = -2; i < 7; i++) {
+                long elapsed = refreshLocalIndex();
+                if (i >= 0) refreshed.put(elapsed);
+            }
+            reportTiming("localRefreshNs", refreshed);
+            JSONArray verified = new JSONArray(), allocations = new JSONArray();
+            for (int i = -1; i < 5; i++) {
+                long before = Long.parseLong(android.os.Debug.getRuntimeStat("art.gc.bytes-allocated"));
+                long elapsed = refreshVerifiedIndex();
+                long after = Long.parseLong(android.os.Debug.getRuntimeStat("art.gc.bytes-allocated"));
+                if (i >= 0) {
+                    verified.put(elapsed);
+                    allocations.put(after - before);
+                }
+            }
+            reportTiming("verifiedRefreshNs", verified);
+            reportTiming("refreshAllocatedBytes", allocations);
+        }
+        openAllNotesFromRecent();
+        if (benchmark) {
+            JSONArray samples = new JSONArray();
+            for (String query : new String[]{"t", "tr", "tra", "tran", "trans", "transe", "transec", "transect", "TRANSECT ΔT"}) {
+                onNotebook(activity -> {
+                    EditText search = activity.findViewById(R.id.notes_search);
+                    long start = SystemClock.elapsedRealtimeNanos();
+                    search.setText(query);
+                    samples.put(SystemClock.elapsedRealtimeNanos() - start);
+                    assertTrue(containsText(activity.findViewById(R.id.notes_sheet), count + " of " + count));
+                });
+            }
+            reportTiming("startLongSearchNs", new JSONArray().put(samples.remove(0)));
+            reportTiming("firstBodySearchNs", new JSONArray().put(samples.remove(0)));
+            reportTiming("longSearchNs", samples);
+            JSONArray misses = new JSONArray();
+            for (String query : new String[]{"xx", "xxy", "xxyy", "xxyyz", "xxyyzz", "🏔", "ΔTX", "bank missing", "#bank upstreamz"}) {
+                onNotebook(activity -> {
+                    EditText search = activity.findViewById(R.id.notes_search);
+                    long start = SystemClock.elapsedRealtimeNanos();
+                    search.setText(query);
+                    misses.put(SystemClock.elapsedRealtimeNanos() - start);
+                });
+                assertNotesMatch(new String[]{"No matching notes"}, new String[]{newest});
+            }
+            reportTiming("startLongMissNs", new JSONArray().put(misses.remove(0)));
+            misses.remove(0);
+            reportTiming("longMissNs", misses);
+        }
+        setNotesQuery("tran");
+        assertNotesMatch(new String[]{newest}, new String[]{"No matching notes"});
+        AtomicReference<View> card = new AtomicReference<>(), empty = new AtomicReference<>();
+        onNotebook(activity -> card.set(clickableEntry(activity.findViewById(R.id.entry_list), newest)));
+        assertNotNull(card.get());
+        setNotesQuery("transect");
+        instrumentation.waitForIdleSync();
+        onNotebook(activity -> assertSame("Typing through a stable page must keep its live cards", card.get(),
+                clickableEntry(activity.findViewById(R.id.entry_list), newest)));
+        setNotesQuery("transect ups");
+        assertNotesMatch(new String[]{"Station [0]"}, new String[]{newest});
+        setNotesQuery("transect upss");
+        assertNotesMatch(new String[]{"No matching notes"}, new String[]{"Station [0]"});
+        onNotebook(activity -> empty.set(((ViewGroup) activity.findViewById(R.id.entry_list)).getChildAt(0)));
+        setNotesQuery("transect upsss");
+        instrumentation.waitForIdleSync();
+        onNotebook(activity -> assertSame("A longer miss should keep the same message", empty.get(),
+                ((ViewGroup) activity.findViewById(R.id.entry_list)).getChildAt(0)));
+        setNotesQuery("transect");
+        assertNotesMatch(new String[]{newest}, new String[]{"No matching notes"});
+        setNotesQuery("  #BANK\tUPSTREAM δT  ");
+        assertNotesMatch(new String[]{"Station [0]"}, new String[]{newest});
+        store.saveText(projectUri, "log-0", "Updated station\nCalibrated", new JSONObject());
+        CaptureUpdates.entrySaved(context, projectUri, "log-0");
+        assertNotesMatch(new String[]{"No matching notes"}, new String[]{"Station [0]", newest});
+        setNotesQuery("calibrated #bank");
+        assertNotesMatch(new String[]{"Updated station"}, new String[]{newest});
+        setNotesQuery("");
+        assertNotesMatch(new String[]{newest}, new String[]{"Station [0]"});
+        onNotebook(activity -> {
+            TextView preview = activity.findViewById(R.id.recent_note_preview);
+            assertTrue(preview.getText().toString().contains(newest));
+            assertTrue("A two-line preview should not copy the full log", preview.length() < text.length());
+        });
+    }
+
+    @Test public void twoIndexUpdatesBeforeLayoutKeepTheRequestedReadingPosition() throws Exception {
+        seedNotes(60);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openAllNotesFromRecent();
+        onNotebook(activity -> ((ListView) activity.findViewById(R.id.entry_list)).setSelectionFromTop(32, -9));
+        assertNotesMatch(new String[]{"Trial 27"}, new String[]{"Trial 59"});
+        int[] before = new int[2];
+        onNotebook(activity -> {
+            ListView list = activity.findViewById(R.id.entry_list);
+            clickableEntry(list, "Trial 27").getLocationOnScreen(before);
+            try {
+                java.lang.reflect.Method discard = MainActivity.class.getDeclaredMethod("discardNoteRows");
+                java.lang.reflect.Method render = MainActivity.class.getDeclaredMethod("renderEntries");
+                discard.setAccessible(true);
+                render.setAccessible(true);
+                discard.invoke(activity);
+                render.invoke(activity);
+                render.invoke(activity);
+            } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
+        });
+        instrumentation.waitForIdleSync();
+        onNotebook(activity -> {
+            ListView list = activity.findViewById(R.id.entry_list);
+            View reading = clickableEntry(list, "Trial 27");
+            assertNotNull("The verified load must keep the cached load's requested position", reading);
+            int[] after = new int[2];
+            reading.getLocationOnScreen(after);
+            assertEquals(before[1], after[1], 1);
+            list.setSelection(0);
+        });
+        assertNotesMatch(new String[]{"Trial 59"}, new String[]{"Trial 27"});
+        seedNotes(1);
+        refreshVerifiedIndex();
+        assertNotesMatch(new String[]{"Trial 60"}, new String[]{"Trial 27"});
+    }
+
+    @Test public void aQueryResetStillStartsAtTheTopWhenTheIndexRefreshesInTheSameFrame() throws Exception {
+        seedNotes(60);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openAllNotesFromRecent();
+        onNotebook(activity -> ((ListView) activity.findViewById(R.id.entry_list)).setSelectionFromTop(32, -9));
+        assertNotesMatch(new String[]{"Trial 27"}, new String[]{"Trial 59"});
+        JSONObject refreshed = store.readProject(projectUri);
+        onNotebook(activity -> {
+            ((EditText) activity.findViewById(R.id.notes_search)).setText("Trial");
+            renderUpdatedIndex(activity, refreshed);
+        });
+        instrumentation.waitForIdleSync();
+        onNotebook(activity -> {
+            ListView list = activity.findViewById(R.id.entry_list);
+            assertEquals(60, list.getCount());
+            assertFalse("Changing the query resets the list even if every row matches", list.canScrollVertically(-1));
+            assertNotNull(clickableEntry(list, "Trial 59"));
+        });
+    }
+
+    @Test public void aReplacedVisibleNoteCannotBeOpenedOrEditedBeforeLayout() throws Exception {
+        seedNotes(3);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openAllNotesFromRecent();
+        JSONObject replacement = store.readProject(projectUri);
+        replacement.put("revision", replacement.getLong("revision") + 1);
+        replacement.getJSONArray("entries").getJSONObject(2)
+                .put("createdAt", Instant.ofEpochSecond(1_700_000_300L).toString())
+                .put("title", "Replacement observation").put("text", "New measurement");
+        onNotebook(activity -> {
+            View card = clickableEntry(activity.findViewById(R.id.entry_list), "Trial 2");
+            assertNotNull(card);
+            renderUpdatedIndex(activity, replacement);
+            card.performClick();
+            assertNull("An old click must not show the removed note", readField(activity, "entryViewer"));
+            card.performLongClick();
+            assertNull("An old hold must not edit the replacement", readField(activity, "noteDialog"));
+        });
+        assertNotesMatch(new String[]{"Replacement observation"}, new String[]{"Trial 2"});
+        openEntryFromAllNotes("Replacement observation");
+        onEntryViewer(viewer -> {
+            assertEquals("New measurement", ((TextView) viewer.findViewById(EntryViewer.ENTRY_TEXT_ID)).getText().toString());
+            assertTrue(viewer.findViewById(EntryViewer.CLOSE_ID).performClick());
+        });
+    }
+
+    private void renderUpdatedIndex(MainActivity activity, JSONObject updated) {
+        try {
+            java.lang.reflect.Method update = MainActivity.class.getDeclaredMethod("updateProjectIndex", JSONObject.class);
+            java.lang.reflect.Method render = MainActivity.class.getDeclaredMethod("renderEntries");
+            update.setAccessible(true);
+            render.setAccessible(true);
+            update.invoke(activity, updated);
+            render.invoke(activity);
+        } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
+    }
+
+    @Test public void arrivingNotesCannotRedirectARecentTapButAllowTheSwipe() throws Exception {
+        seedNotes(24);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 23");
+        for (int i = 24; i <= 26; i++) {
+            seedNotes(1);
+            JSONObject updated = store.readProject(projectUri);
+            boolean queuedClick = i == 25, swipe = i == 26;
+            onNotebook(activity -> {
+                TouchPath press = recentCardTouch(activity);
+                press.send(MotionEvent.ACTION_DOWN, 0, 0);
+                if (queuedClick) press.send(MotionEvent.ACTION_UP, 0, 0);
+                renderUpdatedIndex(activity, updated);
+                if (swipe) press.send(MotionEvent.ACTION_MOVE, 0, -80);
+                if (!queuedClick) press.send(MotionEvent.ACTION_UP, 0, swipe ? -80 : 0);
+            });
+            if (!swipe) {
+                instrumentation.waitForIdleSync();
+                assertRecentGestureStayedOnRecord();
+                awaitRecentTitle("Trial " + i);
+            }
+        }
+        awaitAllNotesVisible();
+        assertNotesMatch(new String[]{"Trial 26"}, new String[]{"Trial 0"});
+        onNotebook(activity -> assertTrue(activity.findViewById(R.id.close_notes).performClick()));
+        awaitNotebookReady();
+        openRecentEntry();
+        onEntryViewer(viewer -> {
+            assertEquals("entry-26", ((JSONObject) readField(viewer, "entry")).optString("id"));
+            assertTrue(viewer.findViewById(EntryViewer.CLOSE_ID).performClick());
+        });
+    }
+
+    @Test public void aNewNoteOnTheSameDayKeepsThePartlyScrolledCardInPlace() throws Exception {
+        seedNotes(24, true);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openAllNotesFromRecent();
+        int[] before = new int[2];
+        onNotebook(activity -> {
+            ListView list = activity.findViewById(R.id.entry_list);
+            list.scrollListBy(Math.round(12 * activity.getResources().getDisplayMetrics().density));
+            assertTrue(list.canScrollVertically(-1));
+            assertEquals(0, list.getFirstVisiblePosition());
+            View reading = clickableEntry(list, "Trial 23");
+            assertNotNull(reading);
+            reading.getLocationOnScreen(before);
+        });
+        seedNotes(1, true);
+        refreshVerifiedIndex();
+        instrumentation.waitForIdleSync();
+        onNotebook(activity -> {
+            ListView list = activity.findViewById(R.id.entry_list);
+            assertEquals("The new note has loaded", 25, list.getCount());
+            View reading = clickableEntry(list, "Trial 23");
+            assertNotNull(reading);
+            int[] after = new int[2];
+            reading.getLocationOnScreen(after);
+            assertEquals("Moving the day heading to the new note must not shift the card", before[1], after[1], 1);
+            list.setSelection(0);
+        });
+        assertNotesMatch(new String[]{"Trial 24"}, new String[]{"Trial 0"});
+        seedNotes(1, true);
+        refreshVerifiedIndex();
+        assertNotesMatch(new String[]{"Trial 25"}, new String[]{"Trial 0"});
+        onNotebook(activity -> assertFalse("Readers at the top see arrivals immediately",
+                activity.findViewById(R.id.entry_list).canScrollVertically(-1)));
+    }
+
+    @Test public void recycledCardsOpenAndEditOnlyTheVisibleNote() throws Exception {
+        seedNotes(72, true);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openAllNotesFromRecent();
+        onNotebook(activity -> {
+            ListView list = activity.findViewById(R.id.entry_list);
+            Set<View> initialRows = new java.util.HashSet<>();
+            for (int i = 0; i < list.getChildCount(); i++) initialRows.add(list.getChildAt(i));
+            boolean recycled = false;
+            for (int step = 0; step < 72 && list.canScrollVertically(1); step++) {
+                list.scrollListBy(list.getHeight());
+                if (list.getFirstVisiblePosition() <= initialRows.size()) continue;
+                for (int i = 0; i < list.getChildCount(); i++)
+                    if (initialRows.contains(list.getChildAt(i))) recycled = true;
+            }
+            assertTrue("Scrolling must actually reuse the initial views", recycled);
+            assertFalse(list.canScrollVertically(1));
+            View oldest = clickableEntry(list, "Trial 0");
+            assertNotNull(oldest);
+            assertTrue(containsText(oldest, "#bench-0"));
+            assertFalse(containsText(list, "#bench-71"));
+            assertTrue(oldest.getContentDescription().toString().startsWith("Trial 0, "));
+            assertTrue(oldest.getContentDescription().toString().contains("#bench-0"));
+            assertTrue(oldest.performLongClick());
+        });
+        awaitNoteDialog();
+        onNoteDialog(dialog -> {
+            assertEquals("Trial 0", ((EditText) dialog.findViewById(R.id.note_title_input)).getText().toString());
+            assertEquals("only oldest", ((EditText) dialog.findViewById(R.id.note_text_input)).getText().toString());
+            dialog.cancel();
+        });
+        awaitAllNotesVisible();
+        instrumentation.waitForIdleSync();
+        onNotebook(activity -> {
+            View page = activity.findViewById(R.id.capture_pages);
+            View card = clickableEntry(activity.findViewById(R.id.entry_list), "Trial 0");
+            assertNotNull(card);
+            Rect bounds = new Rect();
+            assertTrue(card.getGlobalVisibleRect(bounds));
+            int[] origin = new int[2];
+            page.getLocationOnScreen(origin);
+            TouchPath tap = new TouchPath(page, bounds.centerX() - origin[0], bounds.centerY() - origin[1]);
+            tap.send(MotionEvent.ACTION_DOWN, 0, 0);
+            tap.send(MotionEvent.ACTION_UP, 0, 0);
+        });
+        awaitEntryViewer();
+        onEntryViewer(viewer -> {
+            assertEquals("entry-0", ((JSONObject) readField(viewer, "entry")).optString("id"));
+            assertEquals("only oldest", ((TextView) viewer.findViewById(EntryViewer.ENTRY_TEXT_ID)).getText().toString());
+            assertTrue(viewer.findViewById(EntryViewer.CLOSE_ID).performClick());
+        });
+    }
+
+    @Test public void longNotebookKeepsItsReadingPositionAndOnlyHoldsNearbyCards() throws Exception {
+        boolean benchmark = "true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteBenchmark"));
+        int count = benchmark ? 1000 : 160;
+        seedNotes(count);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial " + (count - 1));
+        openAllNotesFromRecent();
+        long start = SystemClock.elapsedRealtimeNanos();
+        await("the oldest observation is fully visible", 45_000, () -> {
+            AtomicBoolean reached = new AtomicBoolean();
+            onNotebook(activity -> {
+                ListView scroll = activity.findViewById(R.id.entry_list);
+                if (scroll.canScrollVertically(1)) scroll.setSelectionFromTop(scroll.getCount() - 1, 0);
+                View oldest = clickableEntry(scroll, "Trial 0");
+                Rect card = new Rect();
+                reached.set(oldest != null && oldest.getGlobalVisibleRect(card) && card.height() == oldest.getHeight());
+            });
+            return reached.get();
+        });
+        long traversal = SystemClock.elapsedRealtimeNanos() - start;
+        instrumentation.waitForIdleSync();
+        int[] initial = new int[2];
+        AtomicInteger rows = new AtomicInteger(), views = new AtomicInteger();
+        onNotebook(activity -> {
+            ViewGroup list = activity.findViewById(R.id.entry_list);
+            rows.set(list.getChildCount());
+            views.set(viewCount(list));
+            View oldest = clickableEntry(list, "Trial 0");
+            assertNotNull(oldest);
+            oldest.getLocationOnScreen(initial);
+        });
+        JSONArray refresh = new JSONArray();
+        for (int i = 0; i < (benchmark ? 5 : 1); i++) {
+            store.saveText(projectUri, "new-" + i, "New arrival " + i, new JSONObject(), new JSONArray());
+            refresh.put(refreshVerifiedIndex());
+            instrumentation.waitForIdleSync();
+        }
+        int[] after = new int[2];
+        onNotebook(activity -> {
+            ViewGroup list = activity.findViewById(R.id.entry_list);
+            View oldest = clickableEntry(list, "Trial 0");
+            if (oldest != null) oldest.getLocationOnScreen(after);
+        });
+        if (benchmark) {
+            reportTiming("deepTraversalNs", new JSONArray().put(traversal));
+            reportTiming("deepRefreshNs", refresh);
+            reportTiming("deepRowsBenchmark", new JSONArray().put(rows.get()).put(views.get()).put(initial[1]).put(after[1]));
+        }
+        assertEquals("An arriving note must not move the note being read", initial[1], after[1], 1);
+        assertTrue("Only rows near the viewport should retain views, found " + rows.get(), rows.get() < count / 2);
+        notebook.recreate();
+        awaitAllNotesVisible();
+        assertNotesMatch(new String[]{"Trial 0"}, new String[]{"New arrival 0"});
+        onNotebook(activity -> {
+            View oldest = clickableEntry(activity.findViewById(R.id.entry_list), "Trial 0");
+            assertNotNull(oldest);
+            oldest.getLocationOnScreen(after);
+            assertEquals("Recreating the activity keeps the reading position", initial[1], after[1], 1);
+        });
+        openEntryFromAllNotes("Trial 0");
+        onEntryViewer(viewer -> {
+            assertEquals("only oldest", ((TextView) viewer.findViewById(EntryViewer.ENTRY_TEXT_ID)).getText().toString());
+            assertTrue(viewer.findViewById(EntryViewer.CLOSE_ID).performClick());
+        });
+        setNotesQuery("New arrival 0");
+        assertNotesMatch(new String[]{"New arrival 0"}, new String[]{"Trial 0"});
+        assertOnlyNote("new-0");
+    }
+
+    private int viewCount(View node) {
+        int count = 1;
+        if (node instanceof ViewGroup group)
+            for (int i = 0; i < group.getChildCount(); i++) count += viewCount(group.getChildAt(i));
+        return count;
+    }
+
+    @Test public void longNotebookRendersOnDemandAndSearchesEveryNote() throws Exception {
+        boolean benchmark = "true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteBenchmark"));
+        int count = benchmark ? 1000 : 80;
+        seedNotes(count);
+        if (benchmark) {
+            WorkingProjectFiles folder = new WorkingProjectFiles(store);
+            JSONArray samples = new JSONArray();
+            for (int i = -2; i < 7; i++) {
+                long start = SystemClock.elapsedRealtimeNanos();
+                JSONObject index = folder.read(projectUri);
+                long elapsed = SystemClock.elapsedRealtimeNanos() - start;
+                assertEquals(count, index.getJSONArray("entries").length());
+                if (i >= 0) samples.put(elapsed);
+            }
+            reportTiming("readFolderNs", samples);
+            JSONArray cachedReads = new JSONArray();
+            for (int i = -2; i < 7; i++) {
+                long start = SystemClock.elapsedRealtimeNanos();
+                JSONObject index = store.readProject(projectUri);
+                long elapsed = SystemClock.elapsedRealtimeNanos() - start;
+                assertEquals(count, index.getJSONArray("entries").length());
+                if (i >= 0) cachedReads.put(elapsed);
+            }
+            reportTiming("readProjectNs", cachedReads);
+            assertEquals(count, store.readCachedProject(projectUri).getJSONArray("entries").length());
+        }
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial " + (count - 1));
+        AtomicInteger hiddenChildren = new AtomicInteger();
+        onNotebook(activity -> hiddenChildren.set(((ViewGroup) activity.findViewById(R.id.entry_list)).getChildCount()));
+        openAllNotesFromRecent();
+        if (benchmark) {
+            JSONArray samples = new JSONArray();
+            for (int i = -2; i < 7; i++) {
+                String query = i % 2 == 0 ? "trial" : "tria";
+                onNotebook(activity -> {
+                    EditText search = activity.findViewById(R.id.notes_search);
+                    long start = SystemClock.elapsedRealtimeNanos();
+                    search.setText(query);
+                    samples.put(SystemClock.elapsedRealtimeNanos() - start);
+                    assertTrue(containsText(activity.findViewById(R.id.notes_sheet), count + " of " + count));
+                });
+            }
+            samples.remove(0);
+            samples.remove(0);
+            reportTiming("setSearchNs", samples);
+            setNotesQuery("");
+            if ("true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteUniqueTags"))) {
+                JSONArray taps = new JSONArray();
+                for (int i = -2; i < 7; i++) {
+                    onNotebook(activity -> {
+                        View chip = describedView(activity.findViewById(R.id.notes_sheet), "Filter tag bench-0");
+                        assertNotNull(chip);
+                        long start = SystemClock.elapsedRealtimeNanos();
+                        assertTrue(chip.performClick());
+                        taps.put(SystemClock.elapsedRealtimeNanos() - start);
+                    });
+                }
+                taps.remove(0);
+                taps.remove(0);
+                reportTiming("tagTapNs", taps);
+                assertNotesMatch(new String[]{"Trial 0"}, new String[]{"Trial 1"});
+                onNotebook(activity -> assertTrue(activity.findViewById(R.id.clear_note_filters).performClick()));
+            }
+        }
+        assertEquals("Record should not eagerly inflate hidden history", 0, hiddenChildren.get());
+        instrumentation.waitForIdleSync();
+        onNotebook(activity -> {
+            ViewGroup list = activity.findViewById(R.id.entry_list);
+            assertTrue(list.getChildCount() < count);
+            assertTrue(containsText(list, "Trial " + (count - 1)));
+            assertFalse(containsText(list, "Trial 0"));
+        });
+        setNotesQuery("only oldest");
+        assertNotesMatch(new String[]{"Trial 0"}, new String[]{"Trial 1"});
+        assertOnlyNote("entry-0");
+        onNotebook(activity -> assertTrue(activity.findViewById(R.id.clear_note_filters).performClick()));
+        assertNotesMatch(new String[]{"Trial " + (count - 1)}, new String[]{"Trial 0"});
+        CountDownLatch atEnd = new CountDownLatch(1);
+        AtomicInteger visited = new AtomicInteger();
+        onNotebook(activity -> {
+            ListView scroll = activity.findViewById(R.id.entry_list);
+            scroll.postOnAnimation(new Runnable() {
+                @Override public void run() {
+                    if (!scroll.isShown() || scroll.getFirstVisiblePosition() > visited.get()) {
+                        atEnd.countDown();
+                        return;
+                    }
+                    visited.set(scroll.getLastVisiblePosition() + 1);
+                    if (!scroll.canScrollVertically(1)) {
+                        atEnd.countDown();
+                        return;
+                    }
+                    scroll.scrollListBy(scroll.getHeight());
+                    scroll.postOnAnimation(this);
+                }
+            });
+        });
+        assertTrue("The oldest card becomes reachable through normal scrolling", atEnd.await(15, TimeUnit.SECONDS));
+        assertEquals("No entries skipped during traversal", count, visited.get());
+        onNotebook(activity -> {
+            ListView scroll = activity.findViewById(R.id.entry_list);
+            View oldest = clickableEntry(scroll, "Trial 0");
+            Rect viewport = new Rect(), card = new Rect();
+            assertTrue(oldest != null && scroll.getGlobalVisibleRect(viewport)
+                    && oldest.getGlobalVisibleRect(card) && card.intersect(viewport));
+        });
+        openEntryFromAllNotes("Trial 0");
+        onEntryViewer(viewer -> {
+            assertEquals("only oldest", ((TextView) viewer.findViewById(EntryViewer.ENTRY_TEXT_ID)).getText().toString());
+            assertTrue(viewer.findViewById(EntryViewer.CLOSE_ID).performClick());
+        });
+        onNotebook(activity -> {
+            ((ListView) activity.findViewById(R.id.entry_list)).setSelection(0);
+            assertTrue(activity.findViewById(R.id.close_notes).performClick());
+        });
+        awaitNotebookReady();
+        openAllNotesFromRecent();
+        onNotebook(activity -> {
+            ViewGroup list = activity.findViewById(R.id.entry_list);
+            assertTrue(containsText(list, "Trial " + (count - 1)));
+            assertFalse("Reopening at the top must not rebuild the full history", containsText(list, "Trial 0"));
+        });
+    }
+
+    @Test public void largeTagCollectionsLoadOnScrollAndKeepTheSelectedFilterReachable() throws Exception {
+        seedNotes(100, true);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitRecentTitle("Trial 99");
+        openAllNotesFromRecent();
+        onNotebook(activity -> {
+            ViewGroup tags = (ViewGroup) readField(activity, "tagFilters");
+            assertTrue("Do not create a button for every tag on open", tags.getChildCount() < 100);
+            assertNotNull(describedView(tags, "Filter tag bench-0"));
+        });
+        scrollToLastTag();
+        onNotebook(activity -> assertTrue(activity.findViewById(R.id.close_notes).performClick()));
+        awaitNotebookReady();
+        onNotebook(activity -> {
+            ViewGroup tags = (ViewGroup) readField(activity, "tagFilters");
+            assertTrue("Leaving All notes must release offscreen tag buttons", tags.getChildCount() < 100);
+        });
+        seedNotes(1, true);
+        refreshVerifiedIndex();
+        onNotebook(activity -> {
+            ViewGroup tags = (ViewGroup) readField(activity, "tagFilters");
+            assertEquals("A hidden dirty tag row should not retain stale controls", 0, tags.getChildCount());
+        });
+        openAllNotesFromRecent();
+        scrollToLastTag();
+        onNotebook(activity -> assertTrue(describedView(activity.findViewById(R.id.notes_sheet),
+                "Filter tag bench-99").performClick()));
+        assertNotesMatch(new String[]{"Trial 99"}, new String[]{"Trial 98"});
+        assertOnlyNote("entry-99");
+        notebook.recreate();
+        assertNotesMatch(new String[]{"Trial 99"}, new String[]{"Trial 98"});
+        assertOnlyNote("entry-99");
+        onNotebook(activity -> {
+            View tag = describedView(activity.findViewById(R.id.notes_sheet), "Filter tag bench-99");
+            assertNotNull(tag);
+            assertTrue(tag.isSelected());
+            assertTrue(tag.getGlobalVisibleRect(new Rect()));
+            assertTrue(activity.findViewById(R.id.clear_note_filters).performClick());
+        });
+        assertNotesMatch(new String[]{"Trial 100", "Trial 99", "Trial 98"}, new String[]{});
+    }
+
+    private void scrollToLastTag() throws Exception {
+        await("scroll to the last tag", 10_000, () -> {
+            AtomicBoolean reached = new AtomicBoolean();
+            onNotebook(activity -> {
+                ViewGroup tags = (ViewGroup) readField(activity, "tagFilters");
+                View scroll = (View) tags.getParent();
+                scroll.scrollTo(tags.getWidth(), 0);
+                View tag = describedView(tags, "Filter tag bench-99");
+                Rect viewport = new Rect(), visible = new Rect();
+                reached.set(tag != null && scroll.getGlobalVisibleRect(viewport)
+                        && tag.getGlobalVisibleRect(visible) && visible.intersect(viewport));
+            });
+            return reached.get();
+        });
+    }
+
+    private void seedNotes(int count) throws Exception {
+        seedNotes(count, "true".equals(InstrumentationRegistry.getArguments().getString("fieldnoteUniqueTags")));
+    }
+
+    private void seedNotes(int count, boolean uniqueTags) throws Exception {
+        seedNotes(projectUri, count, uniqueTags);
+    }
+
+    private void seedNotes(Uri project, int count, boolean uniqueTags) throws Exception {
+        WorkingProjectFiles files = new WorkingProjectFiles(store);
+        var previous = files.readCopy(project);
+        JSONObject index = ProjectJson.copyObject(previous.index);
+        JSONArray entries = index.getJSONArray("entries");
+        int start = entries.length();
+        for (int i = start; i < start + count; i++) {
+            String time = Instant.ofEpochSecond(1_700_000_000L + i).toString();
+            entries.put(new JSONObject().put("id", "entry-" + i).put("createdAt", time)
+                    .put("title", "Trial " + i).put("text", i == 0 ? "only oldest" : "Apparatus observation")
+                    .put("textCreatedAt", time).put("textUpdatedAt", time).put("textMetadata", new JSONObject())
+                    .put("tags", new JSONArray().put(uniqueTags ? "bench-" + i : "bench")).put("media", new JSONArray()));
+        }
+        index.put("revision", index.getLong("revision") + 1);
+        files.writeIndex(project, previous, files.prepare(index));
+    }
+
+    private void reportTiming(String name, JSONArray samples) {
+        Bundle result = new Bundle();
+        result.putString(name, samples.toString());
+        instrumentation.sendStatus(0, result);
+    }
+
     @Test public void notesPullDownDismissesOnlyWhenStartedAtTopAndReleased() throws Exception {
         JSONObject metadata = MetadataCollector.snapshot(context);
         for (int i = 0; i < 16; i++)
@@ -965,17 +3387,17 @@ public final class NativeCaptureInstrumentedTest {
         await("the seeded list has a measured scrollable native viewport", 5_000, () -> {
             AtomicBoolean measured = new AtomicBoolean();
             onNotebook(activity -> {
-                ScrollView scroll = activity.findViewById(R.id.notes_scroll);
+                ListView scroll = activity.findViewById(R.id.entry_list);
                 measured.set(scroll != null && scroll.getHeight() > 0 && scroll.getChildCount() > 0
-                        && scroll.getChildAt(0).getHeight() > scroll.getHeight());
+                        && scroll.canScrollVertically(1));
             });
             return measured.get();
         });
         onNotebook(activity -> {
-            ScrollView scroll = activity.findViewById(R.id.notes_scroll);
+            ListView scroll = activity.findViewById(R.id.entry_list);
             assertNotNull(scroll);
-            assertTrue("The fixture contains enough real rows to scroll", scroll.getChildAt(0).getHeight() > scroll.getHeight());
-            scroll.scrollTo(0, 0);
+            assertTrue("The fixture contains enough real rows to scroll", scroll.canScrollVertically(1));
+            assertFalse(scroll.canScrollVertically(-1));
             TouchPath gesture = notesRowTouch(activity);
             gesture.send(MotionEvent.ACTION_DOWN, 0, 0);
             gesture.send(MotionEvent.ACTION_MOVE, 0, 20);
@@ -988,16 +3410,16 @@ public final class NativeCaptureInstrumentedTest {
         onNotebook(activity -> {
             assertNull("A cancelled pull must cancel the row's click", readField(activity, "entryViewer"));
             assertNull(readField(activity, "noteDialog"));
-            ScrollView scroll = activity.findViewById(R.id.notes_scroll);
-            scroll.scrollTo(0, Math.round(48 * activity.getResources().getDisplayMetrics().density));
-            int initialScroll = scroll.getScrollY();
+            ListView scroll = activity.findViewById(R.id.entry_list);
+            scroll.scrollListBy(Math.round(48 * activity.getResources().getDisplayMetrics().density));
+            int initialScroll = -scroll.getChildAt(0).getTop();
             assertTrue("The normal-scroll gesture begins below the top", initialScroll > 0);
             TouchPath gesture = notesRowTouch(activity);
             gesture.send(MotionEvent.ACTION_DOWN, 0, 0);
             gesture.send(MotionEvent.ACTION_MOVE, 0, 20);
             gesture.send(MotionEvent.ACTION_MOVE, 0, 96);
             gesture.send(MotionEvent.ACTION_UP, 0, 96);
-            assertTrue("A downward drag begun below the top scrolls the actual list", scroll.getScrollY() < initialScroll);
+            assertTrue("A downward drag begun below the top scrolls the actual list", -scroll.getChildAt(0).getTop() < initialScroll);
             assertTrue("Reaching the top during a normal drag must not dismiss the list",
                     activity.findViewById(R.id.close_notes).isShown());
         });
@@ -1005,9 +3427,8 @@ public final class NativeCaptureInstrumentedTest {
         awaitAllNotesVisible();
         onNotebook(activity -> {
             assertNull("Normal scrolling must not open an entry", readField(activity, "entryViewer"));
-            ScrollView scroll = activity.findViewById(R.id.notes_scroll);
-            scroll.scrollTo(0, 0);
-            assertEquals(0, scroll.getScrollY());
+            ListView scroll = activity.findViewById(R.id.entry_list);
+            assertFalse(scroll.canScrollVertically(-1));
             TouchPath gesture = notesRowTouch(activity);
             gesture.send(MotionEvent.ACTION_DOWN, 0, 0);
             gesture.send(MotionEvent.ACTION_MOVE, 0, 20);
@@ -1601,6 +4022,7 @@ public final class NativeCaptureInstrumentedTest {
         RecordingService.Snapshot started = RecordingService.snapshot();
         ownedEntryId = started.entryId;
         onNotebook(activity -> {
+            assertRecordingTick(activity, true);
             beginRecordTouch(activity);
             recordTouch.send(MotionEvent.ACTION_MOVE, 90, -90);
             recordTouch.send(MotionEvent.ACTION_UP, 90, -90);
@@ -2047,17 +4469,32 @@ public final class NativeCaptureInstrumentedTest {
         String secondBytes = mediaDigest(second);
         notebook.recreate();
         awaitNotebookReady();
-        openRecentEntry();
+        AtomicReference<View> initialMarker = new AtomicReference<>();
+        onNotebook(activity -> {
+            assertTrue(activity.findViewById(R.id.recent_note_card).performClick());
+            EntryViewer viewer = (EntryViewer) readField(activity, "entryViewer");
+            initialMarker.set(taggedId(mediaCard(viewer, secondId), EntryViewer.MARKER_PLAY_ID, markerId));
+            assertFalse(initialMarker.get().isEnabled());
+        });
         await("both original audio controls resolve in the same entry", 10_000, () -> {
             AtomicBoolean ready = new AtomicBoolean();
             onEntryViewer(viewer -> ready.set(mediaCard(viewer, firstId).findViewById(EntryViewer.AUDIO_PLAY_ID).isEnabled()
                     && mediaCard(viewer, secondId).findViewById(EntryViewer.AUDIO_PLAY_ID).isEnabled()));
             return ready.get();
         });
+        AtomicInteger idleChanges = new AtomicInteger();
+        TextWatcher idleWatcher = countTextChanges(idleChanges);
         onEntryViewer(viewer -> {
+            TextView idlePlay = mediaCard(viewer, firstId).findViewById(EntryViewer.AUDIO_PLAY_ID);
+            idlePlay.addTextChangedListener(idleWatcher);
             View jump = taggedId(mediaCard(viewer, secondId), EntryViewer.MARKER_PLAY_ID, markerId);
             assertNotNull("Each marker exposes its original clip-specific action", jump);
+            assertSame("File resolution should enable the original marker control", initialMarker.get(), jump);
+            assertTrue(jump.isEnabled());
             assertTrue(jump.performClick());
+            SeekBar loading = mediaCard(viewer, secondId).findViewById(EntryViewer.AUDIO_SEEK_ID);
+            assertTrue("The loading timeline covers the selected marker", loading.getMax() > markerOffset);
+            assertEquals("The thumb stays on the marker while preparing", markerOffset, loading.getProgress());
         });
         await("marker jumps within the second original, rather than playing the first clip", 5_000, () -> {
             AtomicBoolean reached = new AtomicBoolean();
@@ -2065,7 +4502,7 @@ public final class NativeCaptureInstrumentedTest {
                 View firstCard = mediaCard(viewer, firstId), secondCard = mediaCard(viewer, secondId);
                 SeekBar firstSeek = firstCard.findViewById(EntryViewer.AUDIO_SEEK_ID);
                 SeekBar secondSeek = secondCard.findViewById(EntryViewer.AUDIO_SEEK_ID);
-                reached.set(secondSeek.getProgress() >= markerOffset - 100
+                reached.set(secondSeek.isEnabled() && secondSeek.getProgress() > markerOffset
                         && secondSeek.getProgress() <= markerOffset + 1200
                         && "Pause audio".contentEquals(secondCard.findViewById(EntryViewer.AUDIO_PLAY_ID).getContentDescription())
                         && firstSeek.getProgress() == 0
@@ -2077,6 +4514,9 @@ public final class NativeCaptureInstrumentedTest {
         onEntryViewer(viewer -> {
             View secondCard = mediaCard(viewer, secondId);
             assertTrue(secondCard.findViewById(EntryViewer.AUDIO_PLAY_ID).performClick());
+            TextView idlePlay = mediaCard(viewer, firstId).findViewById(EntryViewer.AUDIO_PLAY_ID);
+            idlePlay.removeTextChangedListener(idleWatcher);
+            assertEquals("Starting and pausing leave the other clip's controls alone", 0, idleChanges.get());
             SeekBar seek = secondCard.findViewById(EntryViewer.AUDIO_SEEK_ID);
             int target = Math.min(seek.getMax() - 300, seek.getProgress() + 700);
             Bundle progress = new Bundle();
@@ -2125,12 +4565,294 @@ public final class NativeCaptureInstrumentedTest {
         });
     }
 
-    @Test public void failedNewMarkerCanRetryWithChangedLabelThroughAnotherFailure() throws Exception {
+    @Test public void unfinishedMarkerRenameSurvivesRecreationWithoutChangingTheRecording() throws Exception {
         notebook = ActivityScenario.launch(MainActivity.class);
         awaitNotebookReady();
         JSONObject audio = captureAudioWithNativeMarker(null, 500, 1700);
         String entryId = ownedEntryId, mediaId = audio.getString("id");
-        String bytes = mediaDigest(audio);
+        JSONObject marker = audio.getJSONArray("markers").getJSONObject(0);
+        String id = marker.getString("id");
+        String label = "Unfinished field label";
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(taggedId(mediaCard(viewer, mediaId), EntryViewer.MARKER_EDIT_ID, id).performClick()));
+        awaitMarkerDialog();
+        onMarkerDialog(dialog -> {
+            EditText input = dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID);
+            input.setText(label);
+            input.setSelection(11, 16);
+        });
+        recreateWithPendingCapture(null, () -> onNotebook(activity -> {
+            assertTrue(activity.findViewById(R.id.recent_note_card).performClick());
+            assertNull("Opening another editor would displace the unfinished marker", readField(activity, "entryViewer"));
+        }));
+        onMarkerDialog(dialog -> {
+            EditText input = dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID);
+            assertEquals(label, input.getText().toString());
+            assertEquals(11, input.getSelectionStart());
+            assertEquals(16, input.getSelectionEnd());
+            assertNotNull(dialog.findViewById(EntryViewer.MARKER_DELETE_ID));
+        });
+        assertEquals(marker.toString(), markerById(mediaById(readEntry(entryId), mediaId), id).toString());
+        saveMarkerLabel(label);
+        JSONObject edited = mediaById(readEntry(entryId), mediaId);
+        assertEquals(1, edited.getJSONArray("markers").length());
+        JSONObject saved = markerById(edited, id);
+        assertEquals(label, saved.getString("label"));
+        assertEquals(marker.getLong("offsetMs"), saved.getLong("offsetMs"));
+        assertEquals(marker.getString("createdAt"), saved.getString("createdAt"));
+        assertOriginalUnchanged(audio, edited);
+    }
+
+    @Test public void replacementWhilePausedPreservesMarkerLabelUntilTheOriginalReturns() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        JSONObject audio = captureAudioWithNativeMarker(null, 500, 1700);
+        String entryId = ownedEntryId, mediaId = audio.getString("id");
+        String markerId = audio.getJSONArray("markers").getJSONObject(0).getString("id");
+        String label = "Unsaved original label";
+        JSONObject original = store.readProject(projectUri);
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(taggedId(mediaCard(viewer, mediaId), EntryViewer.MARKER_EDIT_ID, markerId).performClick()));
+        awaitMarkerDialog();
+        onMarkerDialog(dialog -> ((EditText) dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID)).setText(label));
+        notebook.moveToState(androidx.lifecycle.Lifecycle.State.CREATED);
+        JSONObject replacement = new JSONObject(original.toString()).put("id", UUID.randomUUID().toString());
+        writeBothIndexes(replacement);
+        notebook.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
+        awaitNotebookReady();
+        assertMarkerAvailableForCopyOnly(label);
+        assertEquals(replacement.toString(), store.readProject(projectUri).toString());
+        JSONObject wrongClip = new JSONObject(original.toString());
+        mediaById(wrongClip.getJSONArray("entries").getJSONObject(0), mediaId)
+                .put("sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        writeBothIndexes(wrongClip);
+        notebook.recreate();
+        awaitNotebookReady();
+        assertMarkerAvailableForCopyOnly(label);
+        assertEquals(wrongClip.toString(), store.readProject(projectUri).toString());
+        writeBothIndexes(original);
+        onNotebook(activity -> {
+            AlertDialog dialog = (AlertDialog) readField(activity, "unavailableMarker");
+            assertTrue(dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        });
+        await("the original clip becomes editable again", 10_000, () -> {
+            AtomicBoolean editable = new AtomicBoolean();
+            onNotebook(activity -> {
+                EntryViewer viewer = (EntryViewer) readField(activity, "entryViewer");
+                editable.set(viewer != null && viewer.editingMarker());
+            });
+            return editable.get();
+        });
+        onMarkerDialog(dialog -> assertEquals(label,
+                ((EditText) dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID)).getText().toString()));
+        saveMarkerLabel(label);
+        assertEquals(label, markerById(mediaById(readEntry(entryId), mediaId), markerId).getString("label"));
+    }
+
+    private void assertMarkerAvailableForCopyOnly(String label) {
+        onNotebook(activity -> {
+            AlertDialog dialog = (AlertDialog) readField(activity, "unavailableMarker");
+            assertNotNull(dialog);
+            assertTrue(dialog.isShowing());
+            TextView retained = dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID);
+            assertTrue(retained.isTextSelectable());
+            assertEquals(label, retained.getText().toString());
+            assertNull(dialog.findViewById(EntryViewer.MARKER_SAVE_ID));
+            activity.onNewIntent(RecordingShortcuts.recordIntent(context));
+            assertEquals(0, readField(activity, "quickMode"));
+        });
+    }
+
+    @Test public void aCompletedMarkerSaveRefreshesTheRecreatedViewerAfterCancel() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        JSONObject audio = captureAudioWithNativeMarker(null, 500, 1700);
+        String entryId = ownedEntryId, mediaId = audio.getString("id");
+        String id = audio.getJSONArray("markers").getJSONObject(0).getString("id");
+        String label = "Updated while rotating";
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(taggedId(mediaCard(viewer, mediaId), EntryViewer.MARKER_EDIT_ID, id).performClick()));
+        awaitMarkerDialog();
+        try (var blocked = new PausedEdits()) {
+            submitMarkerLabel(label);
+            recreateWithMarkerLabel(label);
+            onMarkerDialog(AlertDialog::cancel);
+        }
+        assertEquals(label, markerById(mediaById(readEntry(entryId), mediaId), id).getString("label"));
+        await("the open viewer reflects the saved label", 10_000, () -> {
+            AtomicBoolean updated = new AtomicBoolean();
+            onEntryViewer(viewer -> {
+                View edit = taggedId(mediaCard(viewer, mediaId), EntryViewer.MARKER_EDIT_ID, id);
+                updated.set(edit != null && edit.getContentDescription().toString().contains(label));
+            });
+            return updated.get();
+        });
+        onEntryViewer(viewer -> assertTrue(taggedId(mediaCard(viewer, mediaId), EntryViewer.MARKER_EDIT_ID, id).performClick()));
+        awaitMarkerDialog();
+        onMarkerDialog(dialog -> assertEquals(label,
+                ((EditText) dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID)).getText().toString()));
+    }
+
+    @Test public void aDelayedMarkerSaveCannotOverwriteANewerRenameAfterRotation() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        JSONObject audio = captureAudioWithNativeMarker(null, 500, 1700);
+        String entryId = ownedEntryId, mediaId = audio.getString("id");
+        String markerId = audio.getJSONArray("markers").getJSONObject(0).getString("id");
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(taggedId(mediaCard(viewer, mediaId), EntryViewer.MARKER_EDIT_ID, markerId).performClick()));
+        awaitMarkerDialog();
+        JSONObject initial = store.readProject(projectUri);
+        java.util.concurrent.FutureTask<JSONObject> first;
+        try (var blocked = new PausedEdits()) {
+            submitMarkerLabel("First label");
+            first = blocked.afterSubmission(() -> store.readProject(projectUri));
+            recreateWithMarkerLabel("First label");
+            submitMarkerLabel("Second label");
+            assertMarkerRevisions(initial, store.readProject(projectUri), 0);
+        }
+        awaitMarkerSaved();
+        JSONObject intermediate = first.get(5, TimeUnit.SECONDS);
+        assertMarkerRevisions(initial, intermediate, 1);
+        assertEquals("First label", markerById(findMedia(intermediate, "audio"), markerId).getString("label"));
+        assertMarkerRevisions(initial, store.readProject(projectUri), 2);
+        JSONObject saved = mediaById(readEntry(entryId), mediaId);
+        assertEquals(1, saved.getJSONArray("markers").length());
+        assertEquals("Second label", markerById(saved, markerId).getString("label"));
+        assertOriginalUnchanged(audio, saved);
+    }
+
+    @Test public void completedMarkerWriteDuringRecreationIsNotOfferedForSubmissionAgain() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        JSONObject audio = captureAudioWithNativeMarker(null, 500, 1700);
+        String entryId = ownedEntryId, mediaId = audio.getString("id");
+        String markerId = audio.getJSONArray("markers").getJSONObject(0).getString("id");
+        String label = "Verified on return";
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(taggedId(mediaCard(viewer, mediaId), EntryViewer.MARKER_EDIT_ID, markerId).performClick()));
+        awaitMarkerDialog();
+        try (var barrier = TestDocumentsProvider.blockNextWorkingIndexWrite(projectUri)) {
+            onMarkerDialog(dialog -> {
+                ((EditText) dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID)).setText(label);
+                assertTrue(dialog.findViewById(EntryViewer.MARKER_SAVE_ID).performClick());
+            });
+            assertTrue(barrier.awaitBlocked(10, TimeUnit.SECONDS));
+            notebook.recreate();
+            assertTrue("Activity recreation does not wait on storage", barrier.isBlocked());
+        }
+        awaitNotebookReady();
+        onEntryViewer(viewer -> assertFalse("A confirmed save should close the editor", viewer.editingMarker()));
+        JSONObject saved = mediaById(readEntry(entryId), mediaId);
+        assertEquals(1, saved.getJSONArray("markers").length());
+        assertEquals(label, markerById(saved, markerId).getString("label"));
+    }
+
+    @Test public void openMarkerEditorRejectsAReplacementProjectOrAudioClip() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        JSONObject audio = captureAudioWithNativeMarker(null, 500, 1700);
+        String entryId = ownedEntryId, mediaId = audio.getString("id");
+        String markerId = audio.getJSONArray("markers").getJSONObject(0).getString("id");
+        openRecentEntry();
+        onEntryViewer(viewer -> assertTrue(taggedId(mediaCard(viewer, mediaId), EntryViewer.MARKER_EDIT_ID, markerId).performClick()));
+        awaitMarkerDialog();
+        File directory = new File(fixtureRoot, "Native capture integration");
+        File index = new File(directory, "index.json");
+        File mirror = new File(directory, "index.pending.json");
+        String original = store.readProject(projectUri).toString();
+        String label = "Observation in the original recording";
+        onMarkerDialog(dialog -> ((EditText) dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID)).setText(label));
+        onNotebook(activity -> {
+            activity.onNewIntent(RecordingShortcuts.recordIntent(context));
+            assertEquals("A shortcut cannot arm the microphone over an unfinished label", 0, readField(activity, "quickMode"));
+        });
+        onMarkerDialog(dialog -> assertEquals(label,
+                ((EditText) dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID)).getText().toString()));
+        for (String change : new String[]{"project", "recording", "marker", "rename", "delete"}) {
+            JSONObject replacement = new JSONObject(original);
+            JSONObject clip = mediaById(replacement.getJSONArray("entries").getJSONObject(0), mediaId);
+            if (change.equals("project")) replacement.put("id", UUID.randomUUID().toString());
+            else if (change.equals("marker")) markerById(clip, markerId).put("createdAt", "2023-01-01T01:00:00Z");
+            else if (change.equals("rename") || change.equals("delete"))
+                markerById(clip, markerId).put("label", "Changed since the editor opened");
+            else clip.put("sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            byte[] changed = replacement.toString().getBytes(StandardCharsets.UTF_8);
+            Files.write(index.toPath(), changed);
+            Files.write(mirror.toPath(), changed);
+            onMarkerDialog(dialog -> {
+                ((EditText) dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID)).setText(label);
+                assertTrue(dialog.findViewById(change.equals("delete")
+                        ? EntryViewer.MARKER_DELETE_ID : EntryViewer.MARKER_SAVE_ID).performClick());
+            });
+            PausedEdits.awaitCompletion();
+            instrumentation.waitForIdleSync();
+            assertArrayEquals(changed, Files.readAllBytes(index.toPath()));
+            assertArrayEquals(changed, Files.readAllBytes(mirror.toPath()));
+            onMarkerDialog(dialog -> {
+                EditText input = dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID);
+                assertEquals(label, input.getText().toString());
+                assertNotNull(input.getError());
+            });
+        }
+        Files.write(index.toPath(), original.getBytes(StandardCharsets.UTF_8));
+        Files.write(mirror.toPath(), original.getBytes(StandardCharsets.UTF_8));
+        saveMarkerLabel(label);
+        assertEquals(label, markerById(mediaById(readEntry(entryId), mediaId), markerId).getString("label"));
+    }
+
+    @Test public void failedNewMarkerCanRetryWithChangedLabelThroughAnotherFailure() throws Exception {
+        retryNewMarker(false);
+    }
+
+    @Test public void failedNewMarkerKeepsItsIdentityThroughRecreationAndRetries() throws Exception {
+        retryNewMarker(true);
+    }
+
+    @Test public void threeQueuedLabelsAcrossRecreationsUseTheSameNewMarker() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        JSONObject audio = captureAudioWithNativeMarker(null, 500, 1700);
+        String entryId = ownedEntryId, mediaId = audio.getString("id");
+        openPlaybackMarker(mediaId);
+        AtomicReference<String> markerId = new AtomicReference<>();
+        onEntryViewer(viewer -> markerId.set(viewer.currentMarkerDraft().id));
+        JSONObject initial = store.readProject(projectUri);
+        java.util.concurrent.FutureTask<JSONObject> first, second;
+        try (var blocked = new PausedEdits()) {
+            submitMarkerLabel("A");
+            first = blocked.afterSubmission(() -> store.readProject(projectUri));
+            recreateWithMarkerLabel("A");
+            submitMarkerLabel("B");
+            second = blocked.afterSubmission(() -> store.readProject(projectUri));
+            recreateWithMarkerLabel("B");
+            submitMarkerLabel("C");
+        }
+        JSONObject added = first.get(5, TimeUnit.SECONDS), renamed = second.get(5, TimeUnit.SECONDS);
+        assertMarkerRevisions(initial, added, 1);
+        assertMarkerRevisions(initial, renamed, 2);
+        assertEquals("A", markerById(findMedia(added, "audio"), markerId.get()).getString("label"));
+        assertEquals("B", markerById(findMedia(renamed, "audio"), markerId.get()).getString("label"));
+        JSONObject saved = mediaById(readEntry(entryId), mediaId);
+        assertEquals(2, saved.getJSONArray("markers").length());
+        assertEquals("C", markerById(saved, markerId.get()).getString("label"));
+        assertMarkerRevisions(initial, store.readProject(projectUri), 3);
+        awaitMarkerSaved();
+        assertOriginalUnchanged(audio, saved);
+    }
+
+    private void assertMarkerRevisions(JSONObject initial, JSONObject saved, int edits) throws Exception {
+        String before = findMedia(initial, "audio").getJSONObject("transcript").getString("status");
+        String after = findMedia(saved, "audio").getJSONObject("transcript").getString("status");
+        if (!before.equals(after)) {
+            assertEquals("pending", before);
+            assertTrue(after, "complete".equals(after) || "no_speech".equals(after) || "failed".equals(after));
+            edits++;
+        }
+        assertEquals(initial.getLong("revision") + edits, saved.getLong("revision"));
+    }
+
+    private void openPlaybackMarker(String mediaId) throws Exception {
         openRecentEntry();
         await("audio is ready for a new playback marker", 10_000, () -> {
             AtomicBoolean ready = new AtomicBoolean();
@@ -2139,11 +4861,22 @@ public final class NativeCaptureInstrumentedTest {
         });
         onEntryViewer(viewer -> assertTrue(mediaCard(viewer, mediaId).findViewById(EntryViewer.ADD_MARKER_ID).performClick()));
         awaitMarkerDialog();
+    }
+
+    private void retryNewMarker(boolean recreate) throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        JSONObject audio = captureAudioWithNativeMarker(null, 500, 1700);
+        String entryId = ownedEntryId, mediaId = audio.getString("id");
+        String bytes = mediaDigest(audio);
+        openPlaybackMarker(mediaId);
         failMarkerSubmission("First attempt");
         store.retryPending();
         JSONObject recovered = markerByLabel(mediaById(readEntry(entryId), mediaId), "First attempt");
         assertNotNull("The original add is recoverable after failed publication", recovered);
+        if (recreate) recreateWithMarkerLabel("First attempt");
         failMarkerSubmission("Edited after failure");
+        if (recreate) recreateWithMarkerLabel("Edited after failure");
         saveMarkerLabel("Final corrected label");
         JSONObject finalAudio = mediaById(readEntry(entryId), mediaId);
         assertEquals("Retries create one new marker beside the original recording marker", 2,
@@ -2155,6 +4888,13 @@ public final class NativeCaptureInstrumentedTest {
         assertEquals(recovered.getString("createdAt"), corrected.getString("createdAt"));
         assertOriginalUnchanged(audio, finalAudio);
         assertEquals(bytes, mediaDigest(finalAudio));
+    }
+
+    private void recreateWithMarkerLabel(String label) throws Exception {
+        notebook.recreate();
+        awaitNotebookReady();
+        onMarkerDialog(dialog -> assertEquals(label,
+                ((EditText) dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID)).getText().toString()));
     }
 
     private void failMarkerSubmission(String label) throws Exception {
@@ -2320,6 +5060,19 @@ public final class NativeCaptureInstrumentedTest {
                 assertEquals(1, item.getJSONArray("markers").length());
                 assertEquals(item.getString("id"), item.getJSONArray("markers").getJSONObject(0).getString("mediaId"));
                 assertEncodedAudio(store.mediaUri(projectUri, item.getString("path")));
+                await("the recent card shows the published recording and accepts taps", 10_000, () -> {
+                    AtomicBoolean ready = new AtomicBoolean();
+                    onNotebook(activity -> {
+                        List<?> entries = (List<?>) readField(activity, "allNotes");
+                        if (entries.isEmpty()) return;
+                        JSONObject latest = (JSONObject) entries.get(0);
+                        if (!started.entryId.equals(latest.optString("id")) || latest.optBoolean("_pending")) return;
+                        JSONArray clips = latest.optJSONArray("media");
+                        for (int j = 0; clips != null && j < clips.length(); j++)
+                            if (item.optString("id").equals(clips.optJSONObject(j).optString("id"))) ready.set(true);
+                    });
+                    return ready.get();
+                });
                 return item;
             }
         }
@@ -2407,10 +5160,18 @@ public final class NativeCaptureInstrumentedTest {
     }
 
     private void saveMarkerLabel(String label) throws Exception {
+        submitMarkerLabel(label);
+        awaitMarkerSaved();
+    }
+
+    private void submitMarkerLabel(String label) {
         onMarkerDialog(dialog -> {
             ((EditText) dialog.findViewById(EntryViewer.MARKER_LABEL_INPUT_ID)).setText(label);
             assertTrue(dialog.findViewById(EntryViewer.MARKER_SAVE_ID).performClick());
         });
+    }
+
+    private void awaitMarkerSaved() throws Exception {
         await("marker label transaction finishes", 15_000, () -> {
             AtomicBoolean saved = new AtomicBoolean();
             onEntryViewer(viewer -> {
@@ -2436,6 +5197,14 @@ public final class NativeCaptureInstrumentedTest {
 
     private void setNotesQuery(String query) {
         onNotebook(activity -> ((EditText) activity.findViewById(R.id.notes_search)).setText(query));
+    }
+
+    private void assertOnlyNote(String id) {
+        onNotebook(activity -> {
+            ListView list = activity.findViewById(R.id.entry_list);
+            assertEquals("Search must also exclude offscreen entries", 1, list.getCount());
+            assertEquals(id, ((JSONObject) list.getItemAtPosition(0)).optString("id"));
+        });
     }
 
     private void assertNotesMatch(String[] present, String[] absent) throws Exception {
@@ -2608,6 +5377,11 @@ public final class NativeCaptureInstrumentedTest {
     }
 
     private void openSettingsSection(int id) throws Exception {
+        openSettingsHome();
+        onSettingsDialog(dialog -> assertTrue(dialog.findViewById(id).performClick()));
+    }
+
+    private void openSettingsHome() throws Exception {
         onNotebook(activity -> assertTrue(activity.findViewById(R.id.settings_button).performClick()));
         await("the native Settings dialog opens", 5_000, () -> {
             AtomicBoolean showing = new AtomicBoolean();
@@ -2617,7 +5391,6 @@ public final class NativeCaptureInstrumentedTest {
             });
             return showing.get();
         });
-        onSettingsDialog(dialog -> assertTrue(dialog.findViewById(id).performClick()));
     }
 
     private void onSettingsDialog(Consumer<AlertDialog> action) {
@@ -2627,6 +5400,481 @@ public final class NativeCaptureInstrumentedTest {
             assertTrue(dialog.isShowing());
             action.accept(dialog);
         });
+    }
+
+    private static final long INTERRUPTED_START = 1_701_000_000_000L;
+    private static final double AAC_FRAME_MS = Math.ceil(1024 * 1000.0 / 48_000);
+
+    private File interruptedPhoneClip(String entry, boolean active) throws Exception {
+        File file = store.newPendingFile("audio");
+        JSONObject metadata = new JSONObject().put("capturePhase", "recording")
+                .put("audio", new JSONObject().put("container", "MPEG-4").put("codec", "AAC").put("source", "MIC"))
+                .put("optionalMetadata", false);
+        store.beginCapture(projectUri, entry, "audio", file, INTERRUPTED_START, metadata);
+        try (InputStream input = instrumentation.getContext().getAssets().open("spoken-aac-stereo.m4a");
+             OutputStream output = new FileOutputStream(file)) {
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+        }
+        store.addPendingAudioMarker(file, "before-interruption", 500, "Observation", INTERRUPTED_START + 500);
+        if (!active) {
+            File journal = new File(file.getPath() + ".json");
+            byte[] before = Files.readAllBytes(journal.toPath());
+            store.abandonCapture(file, "Release the fixture's in-process recorder");
+            Files.write(journal.toPath(), before);
+        }
+        return file;
+    }
+
+    @Test public void interruptedAudioChecksTheEntireTrackAndKeepsAnUnreadableOriginal() throws Exception {
+        File original = interruptedPhoneClip("damaged", false);
+        File journal = new File(original.getPath() + ".json");
+        byte[] before = Files.readAllBytes(journal.toPath());
+        JSONObject record = new JSONObject(new String(before, StandardCharsets.UTF_8));
+        InterruptedAudio clip = InterruptedAudio.inspect(original, record);
+        // ffprobe reports 6.218 s. Android may include one 1024-sample AAC-LC packet of padding at 48 kHz.
+        assertEquals(6218, clip.durationMs(), AAC_FRAME_MS);
+        byte[] truncated = java.util.Arrays.copyOf(Files.readAllBytes(original.toPath()), (int) original.length() / 2);
+        Files.write(original.toPath(), truncated);
+        assertThrows(IOException.class, () -> InterruptedAudio.inspect(original, record));
+        ProjectStore.CaptureReview review = store.reviewUnsavedCaptures(projectUri, store.knownProjectId(projectUri));
+        assertTrue(review.clips().isEmpty());
+        assertTrue(review.unavailable() > 0);
+        assertArrayEquals(truncated, Files.readAllBytes(original.toPath()));
+        assertArrayEquals(before, Files.readAllBytes(journal.toPath()));
+    }
+
+    private ProjectStore.CaptureReview captureReview() throws Exception {
+        return store.reviewUnsavedCaptures(projectUri, store.knownProjectId(projectUri));
+    }
+
+    @Test public void interruptedReviewExcludesLiveFailedUnknownAndOutOfRangeCaptures() throws Exception {
+        File active = interruptedPhoneClip("active", true);
+        File journal = new File(active.getPath() + ".json");
+        byte[] initial = Files.readAllBytes(journal.toPath());
+        try {
+            assertTrue(captureReview().clips().isEmpty());
+            assertArrayEquals(initial, Files.readAllBytes(journal.toPath()));
+        } finally { store.abandonCapture(active, "Recorder reported failure"); }
+        assertTrue(captureReview().clips().isEmpty());
+        JSONObject record = new JSONObject(new String(initial, StandardCharsets.UTF_8));
+        record.remove("projectId");
+        Files.write(journal.toPath(), record.toString().getBytes(StandardCharsets.UTF_8));
+        assertTrue(captureReview().clips().isEmpty());
+        Files.write(journal.toPath(), initial);
+        store.addPendingAudioMarker(active, "past-the-end", 30_000, "Keep me", INTERRUPTED_START + 30_000);
+        byte[] outOfRange = Files.readAllBytes(journal.toPath());
+        assertTrue(captureReview().clips().isEmpty());
+        store.retryPending();
+        assertArrayEquals(outOfRange, Files.readAllBytes(journal.toPath()));
+        assertTrue(active.exists());
+        assertEquals(0, store.readProject(projectUri).getJSONArray("entries").length());
+    }
+
+    @Test public void recoveryRechecksTheOriginalAndEveryMarkerBeforeStaging() throws Exception {
+        File file = interruptedPhoneClip("verify", false);
+        File journal = new File(file.getPath() + ".json");
+        InterruptedAudio reviewed = captureReview().clips().get(0);
+        byte[] initial = Files.readAllBytes(file.toPath());
+        byte[] changed = initial.clone();
+        changed[changed.length / 2] ^= 1;
+        Files.write(file.toPath(), changed);
+        assertThrows(IOException.class, () -> store.recoverInterruptedAudio(reviewed));
+        assertArrayEquals(changed, Files.readAllBytes(file.toPath()));
+        Files.write(file.toPath(), initial);
+        store.addPendingAudioMarker(file, "added-later", 600, "Another", INTERRUPTED_START + 600);
+        byte[] updated = Files.readAllBytes(journal.toPath());
+        assertThrows(IOException.class, () -> store.recoverInterruptedAudio(reviewed));
+        assertArrayEquals(updated, Files.readAllBytes(journal.toPath()));
+        assertEquals(0, store.readProject(projectUri).getJSONArray("entries").length());
+        InterruptedAudio fresh = captureReview().clips().get(0);
+        store.recoverInterruptedAudio(fresh);
+        assertThrows(IOException.class, () -> store.recoverInterruptedAudio(fresh));
+        await("the reviewed recording publishes once", 15_000,
+                () -> !file.exists() && !journal.exists() && !ProjectPublisher.snapshot().running);
+        JSONArray media = readEntry("verify").getJSONArray("media");
+        assertEquals(1, media.length());
+        assertEquals(2, media.getJSONObject(0).getJSONArray("markers").length());
+    }
+
+    @Test public void interruptedAudioCannotMoveToAnotherOrReplacedProject() throws Exception {
+        File file = interruptedPhoneClip("original", false);
+        File journal = new File(file.getPath() + ".json");
+        byte[] before = Files.readAllBytes(journal.toPath());
+        InterruptedAudio reviewed = captureReview().clips().get(0);
+        Uri root = DocumentsContract.buildTreeDocumentUri(TestDocumentsProvider.AUTHORITY, "root:" + fixtureRoot.getName());
+        Uri other = store.createWorkingProject(root, "Other notebook");
+        store.setCurrentProject(other);
+        assertTrue(store.reviewUnsavedCaptures(other, store.knownProjectId(other)).clips().isEmpty());
+        assertThrows(IOException.class, () -> store.recoverInterruptedAudio(reviewed));
+        assertEquals(0, store.readProject(other).getJSONArray("entries").length());
+        store.setCurrentProject(projectUri);
+        replaceOpenNotebook();
+        assertThrows(IOException.class, () -> store.recoverInterruptedAudio(reviewed));
+        assertEquals(reviewed.projectId(), store.knownProjectId(projectUri));
+        assertEquals(reviewed.projectId(), store.readCachedProject(projectUri).getString("id"));
+        assertThrows(IOException.class, () -> store.reviewUnsavedCaptures(projectUri, reviewed.projectId()));
+        assertEquals(reviewed.projectId(), store.knownProjectId(projectUri));
+        assertEquals(reviewed.projectId(), store.readCachedProject(projectUri).getString("id"));
+        assertEquals(0, store.readProject(projectUri).getJSONArray("entries").length());
+        assertTrue(captureReview().clips().isEmpty());
+        assertArrayEquals(before, Files.readAllBytes(journal.toPath()));
+        assertTrue(file.exists());
+    }
+
+    private File ownedAudioJournal() throws Exception {
+        RecordingService.Snapshot live = RecordingService.snapshot();
+        assertEquals(projectUri, live.projectUri);
+        File pending = new File(context.getFilesDir(), "pending-captures");
+        File[] journals = pending.listFiles((directory, name) -> name.endsWith(".m4a.json"));
+        assertNotNull(journals);
+        File owned = null;
+        for (File path : journals) {
+            JSONObject record = new JSONObject(new String(Files.readAllBytes(path.toPath()), StandardCharsets.UTF_8));
+            if (projectUri.toString().equals(record.optString("projectUri")) && live.entryId.equals(record.optString("entryId")))
+                owned = path;
+        }
+        assertNotNull(owned);
+        return owned;
+    }
+
+    @Test public void lateRecoveryCannotClearANewerFailureOrInterruptAnotherTakeInTheSameEntry() throws Exception {
+        String entryId = "repeat-takes";
+        File earlier = interruptedPhoneClip(entryId, false);
+        InterruptedAudio recovered = captureReview().clips().get(0);
+        store.recoverInterruptedAudio(recovered);
+        await("the interrupted take is saved", 20_000, () -> !earlier.exists() && !ProjectPublisher.snapshot().running);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        Context unavailable = new android.content.ContextWrapper(context) {
+            @Override public Context getApplicationContext() { return this; }
+            @Override public android.content.ComponentName startForegroundService(Intent intent) { return null; }
+        };
+        onNotebook(activity -> {
+            RecordingService.start(unavailable, projectUri, entryId);
+            RecordingService.Snapshot failure = RecordingService.snapshot();
+            assertEquals(RecordingService.State.ERROR, failure.state);
+            RecordingService.acknowledgeRecovery(context, recovered);
+            assertSame(failure, RecordingService.snapshot());
+            RecordingService.start(activity, projectUri, entryId);
+            RecordingService.lock(activity);
+        });
+        await("a new take on the same entry starts", 15_000, () ->
+                recordingState(RecordingService.State.RECORDING) && RecordingService.snapshot().elapsedMs() >= 1200);
+        RecordingService.Snapshot take = RecordingService.snapshot();
+        assertEquals(entryId, take.entryId);
+        assertTrue(take.locked);
+        RecordingService.acknowledgeRecovery(context, recovered);
+        assertSame("A late recovery may not replace a new recording", take, RecordingService.snapshot());
+        onNotebook(activity -> RecordingService.stop(activity));
+        await("both takes are saved", 20_000, () -> recordingState(RecordingService.State.IDLE)
+                && readEntry(entryId).getJSONArray("media").length() == 2);
+    }
+
+    @Test public void stoppedAudioCanBeReviewedAfterJournalFailureWithoutRestart() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        onNotebook(activity -> assertTrue(activity.findViewById(R.id.record_button).performClick()));
+        await("a live recording has enough audio to finalize", 15_000,
+                () -> recordingState(RecordingService.State.RECORDING) && RecordingService.snapshot().elapsedMs() >= 1200);
+        File owned = ownedAudioJournal();
+        byte[] original = Files.readAllBytes(owned.toPath());
+        try {
+            Files.write(owned.toPath(), new byte[]{'{'});
+            onNotebook(activity -> RecordingService.stop(activity));
+            await("finalizing the local journal fails", 15_000,
+                    () -> RecordingService.snapshot().state == RecordingService.State.ERROR);
+            assertTrue(RecordingService.snapshot().error, RecordingService.snapshot().error.contains("journal"));
+        } finally { Files.write(owned.toPath(), original); }
+        JSONObject restored = new JSONObject(new String(original, StandardCharsets.UTF_8));
+        assertEquals("recording", restored.getJSONObject("metadata").getString("capturePhase"));
+        File stopped = new File(owned.getParentFile(), restored.getString("file"));
+        InterruptedAudio.inspect(stopped, restored);
+        File truncated = new File(fixtureRoot, "missing-last-byte.m4a");
+        byte[] bytes = Files.readAllBytes(stopped.toPath());
+        Files.write(truncated.toPath(), java.util.Arrays.copyOf(bytes, bytes.length - 1));
+        assertThrows(IOException.class, () -> InterruptedAudio.inspect(truncated, restored));
+        ProjectStore.CaptureReview review = captureReview();
+        assertEquals("Stopped audio is no longer active after a failed save", 1, review.clips().size());
+        assertEquals(owned.getName(), review.clips().get(0).captureId() + ".m4a.json");
+        assertArrayEquals(original, Files.readAllBytes(owned.toPath()));
+        await("the recording error is visible", 5_000, () -> {
+            AtomicBoolean visible = new AtomicBoolean();
+            onNotebook(activity -> {
+                AlertDialog dialog = (AlertDialog) readField(activity, "recordingDialog");
+                if (dialog != null && dialog.isShowing()) visible.set(dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+            });
+            return visible.get();
+        });
+        openSettingsSection(R.id.settings_storage);
+        onSettingsDialog(dialog -> assertTrue(dialog.findViewById(R.id.review_unsaved_captures).performClick()));
+        AlertDialog prompt = awaitRecoveryDialog();
+        onNotebook(activity -> assertTrue(prompt.getButton(AlertDialog.BUTTON_POSITIVE).performClick()));
+        await("the recovered original is published", 20_000,
+                () -> !owned.exists() && !stopped.exists() && !ProjectPublisher.snapshot().running);
+        assertEquals("Recovering this recording clears its failure", RecordingService.State.IDLE, RecordingService.snapshot().state);
+        assertNull(RecordingService.snapshot().error);
+        notebook.recreate();
+        awaitNotebookReady();
+        onNotebook(activity -> assertNull(readField(activity, "recordingDialog")));
+    }
+
+    private AlertDialog awaitRecoveryDialog() throws Exception {
+        AtomicReference<AlertDialog> prompt = new AtomicReference<>();
+        await("a confirmation is visible", 10_000, () -> {
+            onNotebook(activity -> prompt.set((AlertDialog) readField(activity, "recoveryDialog")));
+            return prompt.get() != null && prompt.get().isShowing();
+        });
+        return prompt.get();
+    }
+
+    @Test public void quickRecordingClosesAudioRecoveryAndLeavesTheOriginalAlone() throws Exception {
+        File file = interruptedPhoneClip("unconfirmed", false);
+        notebook = ActivityScenario.launch(new Intent(context, MainActivity.class).setAction(Intent.ACTION_MAIN)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+        awaitNotebookReady();
+        openSettingsSection(R.id.settings_storage);
+        onSettingsDialog(dialog -> assertTrue(dialog.findViewById(R.id.review_unsaved_captures).performClick()));
+        startQuickRecordingOver(awaitRecoveryDialog());
+        assertTrue(file.exists());
+        assertEquals(1, captureReview().clips().size());
+        assertEquals(1, store.readProject(projectUri).getJSONArray("entries").length());
+    }
+
+    @Test public void quickRecordingClosesWatchStatusBeforeItStarts() throws Exception {
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openSettingsHome();
+        onSettingsDialog(dialog -> {
+            ArrayList<View> links = new ArrayList<>();
+            dialog.getWindow().getDecorView().findViewsWithText(links, "Watch recordings", View.FIND_VIEWS_WITH_TEXT);
+            assertEquals(1, links.size());
+            assertTrue(links.get(0).performClick());
+        });
+        AtomicReference<AlertDialog> status = new AtomicReference<>();
+        onNotebook(activity -> status.set((AlertDialog) readField(activity, "watchDialog")));
+        assertTrue(status.get().isShowing());
+        startQuickRecordingOver(status.get());
+        assertEquals(1, store.readProject(projectUri).getJSONArray("entries").length());
+    }
+
+    private void startQuickRecordingOver(AlertDialog prompt) throws Exception {
+        RecordingService.Snapshot previous = RecordingService.snapshot();
+        onNotebook(activity -> {
+            activity.onNewIntent(RecordingShortcuts.recordIntent(context));
+            assertFalse("The shortcut must not wait behind a dialog", prompt.isShowing());
+        });
+        await("quick capture starts with the dialog out of the way", 15_000, () ->
+                RecordingService.snapshot() != previous && recordingState(RecordingService.State.RECORDING)
+                        && RecordingService.snapshot().elapsedMs() >= 1200);
+        assertEquals(projectUri, RecordingService.snapshot().projectUri);
+        instrumentation.runOnMainSync(() -> RecordingService.stop(context));
+        await("quick capture finishes", 15_000, () -> !RecordingService.isBusy() && !ProjectPublisher.snapshot().running);
+    }
+
+    @Test public void closingStorageCancelsAQueuedReviewBeforeTheNextEdit() throws Exception {
+        interruptedPhoneClip("cancel", false);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openSettingsSection(R.id.settings_storage);
+        AtomicReference<ExecutorService> io = new AtomicReference<>();
+        onNotebook(activity -> io.set((ExecutorService) readField(activity, "io")));
+        CountDownLatch gate = new CountDownLatch(1);
+        var barrier = io.get().submit(() -> gate.await(10, TimeUnit.SECONDS));
+        AtomicInteger reads = TestDocumentsProvider.monitorReads(store.children(projectUri).get("index.json").uri, 0);
+        try {
+            onSettingsDialog(dialog -> {
+                assertTrue(dialog.findViewById(R.id.review_unsaved_captures).performClick());
+                assertTrue(dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            });
+            instrumentation.waitForIdleSync();
+        } finally { gate.countDown(); }
+        assertTrue(barrier.get(5, TimeUnit.SECONDS));
+        io.get().submit(() -> {}).get(5, TimeUnit.SECONDS);
+        assertEquals("Leaving Storage should discard the read-only scan", 0, reads.get());
+        assertEquals(1, captureReview().clips().size());
+    }
+
+    @Test public void interruptedReviewKeepsValidAudioBesideBrokenAndUnconfirmedClips() throws Exception {
+        File valid = interruptedPhoneClip("eligible", false);
+        File empty = interruptedPhoneClip("empty", false);
+        Files.write(empty.toPath(), new byte[0]);
+        File preparing = interruptedPhoneClip("not-started", false);
+        File journal = new File(preparing.getPath() + ".json");
+        JSONObject record = new JSONObject(new String(Files.readAllBytes(journal.toPath()), StandardCharsets.UTF_8));
+        record.getJSONObject("metadata").put("capturePhase", "preparing");
+        Files.write(journal.toPath(), record.toString().getBytes(StandardCharsets.UTF_8));
+        ProjectStore.CaptureReview review = captureReview();
+        assertEquals(1, review.clips().size());
+        assertEquals(ProjectStore.captureIdFor(valid), review.clips().get(0).captureId());
+        assertTrue(review.unavailable() >= 2);
+        assertTrue(empty.exists());
+        assertTrue(preparing.exists());
+    }
+
+    private File olderRecording() throws Exception {
+        File original = interruptedPhoneClip("old-clip", false);
+        File journal = new File(original.getPath() + ".json");
+        JSONObject queued = new JSONObject(new String(Files.readAllBytes(journal.toPath()), StandardCharsets.UTF_8));
+        queued.remove("projectId");
+        queued.getJSONObject("metadata").put("capturePhase", "finalized");
+        queued.put("finalized", true).put("status", "complete").put("endedAtMs", INTERRUPTED_START + 6218);
+        byte[] earlier = queued.toString().getBytes(StandardCharsets.UTF_8);
+        Files.write(journal.toPath(), earlier);
+        return original;
+    }
+
+    private void awaitOlderSaveStatus() throws Exception {
+        await("the capture screen offers to review the older save", 10_000, () -> {
+            AtomicBoolean visible = new AtomicBoolean();
+            onNotebook(activity -> {
+                TextView status = activity.findViewById(R.id.record_status);
+                visible.set(status.isShown() && status.getText().toString().contains("Review older saves"));
+            });
+            return visible.get();
+        });
+    }
+
+    @Test public void upgradedRecordingNeedsAnExplicitDestinationAndKeepsItsMarkers() throws Exception {
+        File original = olderRecording();
+        File journal = new File(original.getPath() + ".json");
+        byte[] earlier = Files.readAllBytes(journal.toPath());
+        String digest = ProjectStore.digest(Files.newInputStream(original.toPath())).hex;
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        awaitOlderSaveStatus();
+        onNotebook(activity -> {
+            assertTrue(((List<?>) readField(activity, "allNotes")).isEmpty());
+            assertTrue(activity.findViewById(R.id.record_status).performClick());
+        });
+        AlertDialog prompt = awaitRecoveryDialog();
+        onNotebook(activity -> {
+            String details = ((TextView) prompt.findViewById(android.R.id.message)).getText().toString();
+            assertTrue(details, details.contains("Older audio"));
+            assertTrue(details, details.contains("Native capture integration"));
+            assertTrue(prompt.getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+        });
+        assertArrayEquals(earlier, Files.readAllBytes(journal.toPath()));
+        assertEquals(0, store.retryPending());
+        assertEquals(0, store.readProject(projectUri).getJSONArray("entries").length());
+        onSettingsDialog(dialog -> assertTrue(dialog.findViewById(R.id.review_unsaved_captures).performClick()));
+        AlertDialog confirmed = awaitRecoveryDialog();
+        onNotebook(activity -> assertTrue(confirmed.getButton(AlertDialog.BUTTON_POSITIVE).performClick()));
+        await("older audio is published once and its private copy released", 20_000,
+                () -> !original.exists() && !journal.exists() && !ProjectPublisher.snapshot().running);
+        JSONArray media = readEntry("old-clip").getJSONArray("media");
+        assertEquals(1, media.length());
+        JSONObject audio = media.getJSONObject(0);
+        assertEquals(digest, mediaDigest(audio));
+        assertEquals("complete", audio.getString("status"));
+        assertEquals(6218, audio.getLong("durationMs"));
+        assertEquals("before-interruption", audio.getJSONArray("markers").getJSONObject(0).getString("id"));
+    }
+
+    @Test public void unsavedJpegCanBeReviewedAndPublishedWithoutChangingItsBytes() throws Exception {
+        File original = store.newPendingFile("photo");
+        File journal = new File(original.getPath() + ".json");
+        try {
+            long request = System.currentTimeMillis();
+            store.beginCapture(projectUri, "camera-recovery", "photo", original, request,
+                    new JSONObject().put("timeSource", "capture_request_wall_clock"));
+            Bitmap source = Bitmap.createBitmap(64, 48, Bitmap.Config.ARGB_8888);
+            try (FileOutputStream output = new FileOutputStream(original)) {
+                source.eraseColor(Color.BLUE);
+                assertTrue(source.compress(Bitmap.CompressFormat.JPEG, 95, output));
+                output.getFD().sync();
+            } finally { source.recycle(); }
+            String digest = ProjectStore.digest(Files.newInputStream(original.toPath())).hex;
+            store.releaseStoppedCapture(original);
+            notebook = ActivityScenario.launch(MainActivity.class);
+            awaitNotebookReady();
+            openSettingsSection(R.id.settings_storage);
+            onSettingsDialog(dialog -> assertTrue(dialog.findViewById(R.id.review_unsaved_captures).performClick()));
+            AlertDialog prompt = awaitRecoveryDialog();
+            onNotebook(activity -> {
+                String details = ((TextView) prompt.findViewById(android.R.id.message)).getText().toString();
+                assertTrue(details, details.contains("Interrupted photo"));
+                assertTrue(prompt.getButton(AlertDialog.BUTTON_NEGATIVE).performClick());
+            });
+            assertTrue(original.exists());
+            assertEquals(0, store.retryPending());
+            onSettingsDialog(dialog -> assertTrue(dialog.findViewById(R.id.review_unsaved_captures).performClick()));
+            AlertDialog confirmed = awaitRecoveryDialog();
+            onNotebook(activity -> assertTrue(confirmed.getButton(AlertDialog.BUTTON_POSITIVE).performClick()));
+            await("the recovered JPEG publishes once", 20_000,
+                    () -> !original.exists() && !journal.exists() && !ProjectPublisher.snapshot().running);
+            JSONArray saved = readEntry("camera-recovery").getJSONArray("media");
+            assertEquals(1, saved.length());
+            JSONObject photo = saved.getJSONObject(0);
+            assertEquals("interrupted", photo.getString("status"));
+            assertEquals(digest, mediaDigest(photo));
+            assertEquals(request, Instant.parse(photo.getString("startedAt")).toEpochMilli());
+            assertTrue(photo.getJSONObject("metadata").has("recoveredAt"));
+        } finally {
+            store.releaseStoppedCapture(original);
+            Files.deleteIfExists(original.toPath());
+            Files.deleteIfExists(journal.toPath());
+        }
+    }
+
+    @Test public void recoveringInterruptedPhoneAudioRequiresConfirmationAndKeepsMarkers() throws Exception {
+        File original = interruptedPhoneClip("interrupted", false);
+        String digest = ProjectStore.digest(Files.newInputStream(original.toPath())).hex;
+        String captureId = ProjectStore.captureIdFor(original);
+        File journal = new File(original.getPath() + ".json");
+        byte[] before = Files.readAllBytes(journal.toPath());
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openSettingsSection(R.id.settings_storage);
+        onSettingsDialog(dialog -> {
+            View review = dialog.findViewById(R.id.review_unsaved_captures);
+            assertNotNull("Project storage offers interrupted audio review", review);
+            assertTrue(review.performClick());
+        });
+        await("recovery describes its estimated end time", 10_000, () -> {
+            AccessibilityNodeInfo root = instrumentation.getUiAutomation().getRootInActiveWindow();
+            if (root == null) return false;
+            try {
+                List<AccessibilityNodeInfo> messages = root.findAccessibilityNodeInfosByText("estimated");
+                try { return !messages.isEmpty(); }
+                finally { for (AccessibilityNodeInfo node : messages) node.recycle(); }
+            } finally { root.recycle(); }
+        });
+        assertArrayEquals(before, Files.readAllBytes(journal.toPath()));
+        assertEquals(0, store.readProject(projectUri).getJSONArray("entries").length());
+        AccessibilityServiceInfo info = instrumentation.getUiAutomation().getServiceInfo();
+        int previousFlags = info.flags;
+        info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+        instrumentation.getUiAutomation().setServiceInfo(info);
+        try {
+            await("confirm recovery", 5_000, () ->
+                    performDialogAction("android:id/button1", AccessibilityNodeInfo.ACTION_CLICK, null));
+        } finally {
+            info.flags = previousFlags;
+            instrumentation.getUiAutomation().setServiceInfo(info);
+        }
+        await("publication verifies and releases the pending recording", 20_000,
+                () -> !original.exists() && !journal.exists() && !ProjectPublisher.snapshot().running);
+        JSONArray media = readEntry("interrupted").getJSONArray("media");
+        assertEquals(1, media.length());
+        JSONObject audio = media.getJSONObject(0);
+        assertEquals(captureId, audio.getString("id"));
+        assertEquals(digest, mediaDigest(audio));
+        assertEquals("interrupted", audio.getString("status"));
+        assertEquals(INTERRUPTED_START, Instant.parse(audio.getString("startedAt")).toEpochMilli());
+        long duration = audio.getLong("durationMs");
+        assertEquals(6218, duration, AAC_FRAME_MS);
+        assertEquals(INTERRUPTED_START + duration, Instant.parse(audio.getString("endedAt")).toEpochMilli());
+        JSONObject metadata = audio.getJSONObject("metadata");
+        assertEquals(duration, metadata.getLong("encodedDurationMs"));
+        assertTrue(metadata.getString("endedAtSource").contains("estimated"));
+        assertFalse(metadata.has("monotonicDurationMs"));
+        assertFalse(metadata.has("endSnapshot"));
+        assertFalse(metadata.getBoolean("optionalMetadata"));
+        assertEquals("finalized", metadata.getString("capturePhase"));
+        assertEquals("before-interruption", audio.getJSONArray("markers").getJSONObject(0).getString("id"));
+        assertEquals(500, audio.getJSONArray("markers").getJSONObject(0).getLong("offsetMs"));
     }
 
     @Test public void darkDefaultAndLightSelectionSurviveActivityRecreation() throws Exception {
@@ -2659,6 +5907,179 @@ public final class NativeCaptureInstrumentedTest {
             info.flags = previousFlags;
             instrumentation.getUiAutomation().setServiceInfo(info);
         }
+    }
+
+    private File unusedModelSlot(SpeechModel model) throws Exception {
+        org.junit.Assume.assumeTrue("A dedicated device with no pending recordings is required",
+                !RecordingService.isBusy() && !ProjectPublisher.snapshot().running && store.pendingCount() == 0);
+        File installed = new File(context.getNoBackupFilesDir(), model.id);
+        File staging = new File(installed.getPath() + ".pending");
+        org.junit.Assume.assumeTrue("The device already has a speech model in this slot",
+                !installed.exists() && !staging.exists());
+        File queue = new File(context.getFilesDir(), "pending-transcripts");
+        await("the previous recording's transcription job finishes", 30_000, () -> {
+            String[] pending = queue.list();
+            return Files.notExists(queue.toPath()) || (pending != null && pending.length == 0);
+        });
+        assertFalse(RecordingService.isBusy() || ProjectPublisher.snapshot().running);
+        assertEquals(0, store.pendingCount());
+        return installed;
+    }
+
+    @Test public void clearingThePreparedSmallModelRequiresConfirmationAndKeepsOfflineAvailability() throws Exception {
+        File directory = new File(context.getNoBackupFilesDir(), SpeechModel.SMALL.id);
+        boolean prepared = directory.isDirectory();
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openSettingsSection(R.id.settings_transcription);
+        onSettingsDialog(dialog -> {
+            View page = dialog.getWindow().getDecorView();
+            View action = clickableEntry(page, "Clear Small cache");
+            assertNull(clickableEntry(page, "Remove " + SpeechModel.SMALL.label));
+            if (prepared) {
+                assertNotNull("Prepared model files can be reclaimed separately from the bundled model", action);
+                assertTrue(action.performClick());
+            } else assertNull(action);
+        });
+        if (prepared) {
+            onNotebook(activity -> {
+                List<?> prompts = (List<?>) readField(activity, "prompts");
+                AlertDialog prompt = (AlertDialog) prompts.get(0);
+                assertTrue(containsText(prompt.getWindow().getDecorView(), "offline"));
+            });
+            respondToRemoval(SpeechModel.SMALL, false);
+            assertTrue(directory.isDirectory());
+        }
+        assertTrue(SpeechModels.isReady(context, SpeechModel.SMALL));
+    }
+
+    @Test public void settingsRemoveOnlyAnUnselectedSpeechModelAfterConfirmation() throws Exception {
+        SpeechModel optional = SpeechModel.LGRAPH;
+        File installed = unusedModelSlot(optional);
+        assertTrue(installed.mkdir());
+        File owned = new File(installed, "fixture-" + UUID.randomUUID());
+        try {
+            assertTrue(owned.createNewFile());
+            SpeechModels.select(context, optional);
+            notebook = ActivityScenario.launch(MainActivity.class);
+            awaitNotebookReady();
+            openSettingsSection(R.id.settings_transcription);
+            String remove = "Remove " + optional.label;
+            onSettingsDialog(dialog -> {
+                View settings = dialog.getWindow().getDecorView();
+                View action = clickableEntry(settings, remove);
+                assertTrue("The selected model cannot be removed", action == null || !action.isShown() || !action.isEnabled());
+                assertTrue(clickableEntry(settings, SpeechModel.SMALL.label).performClick());
+                action = clickableEntry(settings, remove);
+                assertNotNull("Installed models need a removal action", action);
+                assertTrue(action.isShown());
+                assertTrue(action.performClick());
+            });
+            respondToRemoval(optional, false);
+            assertTrue(owned.isFile());
+            assertEquals(SpeechModel.SMALL, SpeechModels.selected(context));
+            onSettingsDialog(dialog -> assertTrue(clickableEntry(dialog.getWindow().getDecorView(), remove).performClick()));
+            respondToRemoval(optional, true);
+            awaitModelRemoval(optional);
+            onSettingsDialog(dialog -> assertTrue(clickableEntry(dialog.getWindow().getDecorView(),
+                    "Get " + optional.label).isEnabled()));
+            assertFalse(installed.exists());
+            assertFalse(new File(installed + ".pending").exists());
+            assertEquals(SpeechModel.SMALL, SpeechModels.selected(context));
+            assertTrue(SpeechModels.isReady(context, SpeechModel.SMALL));
+        } finally {
+            Files.deleteIfExists(owned.toPath());
+            Files.deleteIfExists(installed.toPath());
+        }
+    }
+
+    private void awaitModelRemoval(SpeechModel model) throws Exception {
+        await("the model is removed", 10_000, () -> {
+            AtomicBoolean finished = new AtomicBoolean();
+            onSettingsDialog(dialog -> {
+                View settings = dialog.getWindow().getDecorView();
+                View get = clickableEntry(settings, "Get " + model.label);
+                finished.set(get != null && get.isShown() && containsText(settings, model.label + " removed."));
+            });
+            return finished.get();
+        });
+    }
+
+    private void respondToRemoval(SpeechModel model, boolean confirm) {
+        onNotebook(activity -> {
+            List<?> prompts = (List<?>) readField(activity, "prompts");
+            assertEquals(1, prompts.size());
+            AlertDialog prompt = (AlertDialog) prompts.get(0);
+            assertTrue(prompt.isShowing());
+            assertTrue(containsText(prompt.getWindow().getDecorView(), model.label));
+            assertTrue(prompt.getButton(confirm ? AlertDialog.BUTTON_POSITIVE : AlertDialog.BUTTON_NEGATIVE).performClick());
+        });
+    }
+
+    @Test public void fallbackToSmallDoesNotOfferRemovalOfAStillPreferredModel() throws Exception {
+        SpeechModel optional = SpeechModel.FULL;
+        File installed = unusedModelSlot(optional);
+        assertTrue(installed.mkdir());
+        try {
+            assertTrue(preferences.edit().putString("transcription_model", optional.id).commit());
+            SpeechModels.quarantine(context, optional);
+            assertEquals(SpeechModel.SMALL, SpeechModels.selected(context));
+            notebook = ActivityScenario.launch(MainActivity.class);
+            awaitNotebookReady();
+            openSettingsSection(R.id.settings_transcription);
+            onSettingsDialog(dialog -> {
+                View settings = dialog.getWindow().getDecorView();
+                assertNull(clickableEntry(settings, "Remove " + optional.label));
+                assertTrue(containsText(settings, "Tap Small"));
+                assertTrue(clickableEntry(settings, SpeechModel.SMALL.label).performClick());
+                assertTrue(clickableEntry(settings, "Remove " + optional.label).performClick());
+            });
+            assertEquals(SpeechModel.SMALL.id, preferences.getString("transcription_model", null));
+            respondToRemoval(optional, true);
+            awaitModelRemoval(optional);
+            onSettingsDialog(dialog -> {
+                View settings = dialog.getWindow().getDecorView();
+                assertFalse(containsText(settings, "Select this model again to retry"));
+                assertEquals(SpeechModels.isSupported(context, optional), clickableEntry(settings, "Get " + optional.label).isEnabled());
+            });
+        } finally { Files.deleteIfExists(installed.toPath()); }
+    }
+
+    @Test public void invalidModelFolderReportsFailureAndLetsTheUserTryAgain() throws Exception {
+        SpeechModel model = SpeechModel.LGRAPH;
+        File installed = unusedModelSlot(model);
+        SpeechModels.select(context, SpeechModel.SMALL);
+        notebook = ActivityScenario.launch(MainActivity.class);
+        awaitNotebookReady();
+        openSettingsSection(R.id.settings_transcription);
+        onSettingsDialog(dialog -> assertTrue(clickableEntry(dialog.getWindow().getDecorView(),
+                "Get " + model.label).performClick()));
+        Uri source = DocumentsContract.buildTreeDocumentUri(TestDocumentsProvider.AUTHORITY,
+                "root:" + fixtureRoot.getName());
+        Instrumentation.ActivityMonitor picker = new Instrumentation.ActivityMonitor() {
+            @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, intent.getAction());
+                return new Instrumentation.ActivityResult(Activity.RESULT_OK, new Intent().setData(source));
+            }
+        };
+        instrumentation.addMonitor(picker);
+        try {
+            onSettingsDialog(dialog -> assertTrue(clickableEntry(dialog.getWindow().getDecorView(),
+                    "Choose model folder").performClick()));
+        } finally { instrumentation.removeMonitor(picker); }
+        await("the installation failure is visible", 10_000, () -> {
+            AtomicBoolean failed = new AtomicBoolean();
+            onSettingsDialog(dialog -> {
+                View settings = dialog.getWindow().getDecorView();
+                View get = clickableEntry(settings, "Get " + model.label);
+                failed.set(containsText(settings, "Could not install " + model.label) && get != null && get.isEnabled());
+            });
+            return failed.get();
+        });
+        assertEquals(SpeechModel.SMALL, SpeechModels.selected(context));
+        assertFalse(installed.exists());
+        assertFalse(new File(installed + ".pending").exists());
+        assertTrue(fixtureRoot.isDirectory());
     }
 
     @Test public void transcriptionSettingsShowAllModelsAndInstallFromAFolder() throws Exception {
@@ -2853,6 +6274,11 @@ public final class NativeCaptureInstrumentedTest {
     }
 
     private void saveNote(String title, String body) throws Exception {
+        submitNote(title, body);
+        awaitNoteSaved();
+    }
+
+    private void submitNote(String title, String body) {
         onNoteDialog(dialog -> {
             if (title != null) ((EditText) dialog.findViewById(R.id.note_title_input)).setText(title);
             ((EditText) dialog.findViewById(R.id.note_text_input)).setText(body);
@@ -2860,6 +6286,9 @@ public final class NativeCaptureInstrumentedTest {
             assertTrue(save.isEnabled());
             assertTrue(save.performClick());
         });
+    }
+
+    private void awaitNoteSaved() throws Exception {
         await("text save commits and refreshes the current project", 20_000, () -> {
             AtomicBoolean saved = new AtomicBoolean();
             onNotebook(activity -> {
@@ -2934,23 +6363,22 @@ public final class NativeCaptureInstrumentedTest {
     }
 
     private TouchPath notesRowTouch(MainActivity activity) {
-        ScrollView scroll = activity.findViewById(R.id.notes_scroll);
         ViewGroup entries = activity.findViewById(R.id.entry_list);
         View pages = activity.findViewById(R.id.capture_pages);
         Rect viewport = new Rect();
-        assertTrue("The notes scroll viewport is visible", scroll.getGlobalVisibleRect(viewport));
+        assertTrue("The notes scroll viewport is visible", entries.getGlobalVisibleRect(viewport));
         float density = activity.getResources().getDisplayMetrics().density;
         int[] pagesPosition = new int[2];
         pages.getLocationOnScreen(pagesPosition);
         for (int i = 0; i < entries.getChildCount(); i++) {
             View row = entries.getChildAt(i);
+            if (row instanceof ViewGroup group && group.getChildCount() > 0) row = group.getChildAt(group.getChildCount() - 1);
             Rect visible = new Rect();
             if (!row.isClickable() || !row.getGlobalVisibleRect(visible)
                     || !visible.intersect(viewport) || visible.height() < 16 * density) continue;
             int x = visible.centerX();
             int y = visible.top + Math.min(visible.height() / 2, Math.round(24 * density));
             if (y + 100 * density >= viewport.bottom) continue;
-            // Enter through the page and a real clickable row, exercising ScrollView's touch interception.
             return new TouchPath(pages, x - pagesPosition[0], y - pagesPosition[1]);
         }
         throw new AssertionError("No visible note row has room for the native downward gesture");
@@ -3069,7 +6497,7 @@ public final class NativeCaptureInstrumentedTest {
 
     private View clickableEntry(View view, String titlePart) {
         if (view == null || !view.isShown()) return null;
-        if (view.isClickable() && containsText(view, titlePart)) return view;
+        if (!(view instanceof ListView) && view.isClickable() && containsText(view, titlePart)) return view;
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) {
@@ -3602,6 +7030,10 @@ public final class NativeCaptureInstrumentedTest {
                     extractor.selectTrack(i);
                     assertTrue("Video track must contain encoded samples",
                             extractor.readSampleData(ByteBuffer.allocate(4 * 1024 * 1024), 0) > 0);
+                    long time = extractor.getSampleTime();
+                    assertTrue("An underreported device frame size must not reject a valid video",
+                            InlineCamera.readVideoFrame(extractor, 1));
+                    assertEquals("Retrying must read the same encoded frame", time, extractor.getSampleTime());
                     break;
                 }
             }
